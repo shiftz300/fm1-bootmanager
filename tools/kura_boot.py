@@ -7,6 +7,7 @@ import ctypes as c
 from dataclasses import dataclass
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import secrets
@@ -21,6 +22,10 @@ from build import APP, DIRECTORY, ENTRY_PREFIX, IMAGE_END, IMAGE_MIN, MAX_IMAGES
 HEADER = struct.Struct("<4sIII")
 ROW = struct.Struct("<24sIIIQ32s")
 MAGIC = b"FBK1"
+DELTA_MAGIC = b"FBK2"
+SECTOR = 4096
+HASH_BYTES = 32
+MAX_HASH_BYTES = MAX_IMAGES * ((IMAGE_END - IMAGE_MIN + SECTOR - 1) // SECTOR) * HASH_BYTES
 XIP_BASE = APP & 0xff000000
 
 
@@ -32,6 +37,16 @@ class Image:
     icon: int
     offset: int
     digest: bytes
+    sectors: tuple = ()
+
+
+@dataclass(frozen=True)
+class Transfer:
+    seconds: float
+    verify_seconds: float
+    downloaded: int
+    reused: int
+    cache_hit: bool
 
 
 def sha256(data):
@@ -47,10 +62,16 @@ def check_image(payload, address):
         raise ValueError("image must be a standalone FM-1 binary linked for an aligned slot")
 
 
-def make_catalog(inputs):
+def make_catalog(inputs, incremental=False):
     if not 1 <= len(inputs) <= MAX_IMAGES:
         raise ValueError(f"expected 1–{MAX_IMAGES} firmware entries")
-    table, body, names = bytearray(), bytearray(), set()
+    table, body, hashes, names = bytearray(), bytearray(), bytearray(), set()
+    if incremental:
+        for _, address, _, payload in inputs:
+            check_image(payload, address)
+            for at in range(0, len(payload), SECTOR):
+                hashes += sha256(payload[at:at + SECTOR])
+    index_bytes = HEADER.size + ROW.size * len(inputs) + len(hashes)
     for title, address, icon, payload in inputs:
         encoded = title.encode("ascii")
         if not 1 <= len(encoded) <= 23 or not all(32 <= b <= 126 for b in encoded) or encoded in names:
@@ -59,36 +80,47 @@ def make_catalog(inputs):
             raise ValueError("icon must be 0–3")
         check_image(payload, address)
         names.add(encoded)
-        at = HEADER.size + ROW.size * len(inputs) + len(body)
-        table += ROW.pack(encoded, address, len(payload), icon, at, sha256(payload))
+        table += ROW.pack(encoded, address, len(payload), icon, index_bytes + len(body), sha256(payload))
         body += payload
-    catalog = HEADER.pack(MAGIC, len(inputs), ROW.size, 0) + table
+    magic = DELTA_MAGIC if incremental else MAGIC
+    catalog = HEADER.pack(magic, len(inputs), ROW.size, len(hashes)) + table + hashes
     return catalog + body, sha256(catalog)
 
 
 def fetch_catalog(peer, expected):
     header = peer.read(0, HEADER.size)
-    magic, count, row_bytes, reserved = HEADER.unpack(header)
-    if magic != MAGIC or not 1 <= count <= MAX_IMAGES or row_bytes != ROW.size or reserved:
+    magic, count, row_bytes, hash_bytes = HEADER.unpack(header)
+    if (magic not in (MAGIC, DELTA_MAGIC) or not 1 <= count <= MAX_IMAGES or row_bytes != ROW.size or
+            (magic == MAGIC and hash_bytes) or (magic == DELTA_MAGIC and not hash_bytes) or
+            hash_bytes > MAX_HASH_BYTES or hash_bytes % HASH_BYTES):
         raise ValueError("invalid Kura boot catalog")
-    if HEADER.size + count * ROW.size > peer.extent:
+    table_bytes = count * ROW.size
+    end = HEADER.size + table_bytes + hash_bytes
+    if end > peer.extent:
         raise ValueError("truncated Kura boot catalog")
-    table = peer.read(HEADER.size, count * ROW.size)
+    table = peer.read(HEADER.size, table_bytes + hash_bytes)
     if not hmac.compare_digest(sha256(header + table), expected):
         raise ValueError("Kura catalog does not match the trusted SHA-256")
     images, names = [], set()
-    end = HEADER.size + len(table)
-    for label, address, size, icon, offset, digest in ROW.iter_unpack(table):
+    hash_at = table_bytes
+    for label, address, size, icon, offset, digest in ROW.iter_unpack(table[:table_bytes]):
         name = label.rstrip(b"\0")
         if not 1 <= len(name) <= 23 or not all(32 <= b <= 126 for b in name) or name in names:
             raise ValueError("invalid or duplicate catalog name")
         if not fits(address, size) or icon > 3 or offset != end or size > peer.extent - end:
             raise ValueError("invalid firmware range in catalog")
+        proof = ()
+        if magic == DELTA_MAGIC:
+            hash_end = hash_at + ((size + SECTOR - 1) // SECTOR) * HASH_BYTES
+            if hash_end > len(table):
+                raise ValueError("missing firmware sector hashes")
+            proof = tuple(table[at:at + HASH_BYTES] for at in range(hash_at, hash_end, HASH_BYTES))
+            hash_at = hash_end
         names.add(name)
-        images.append(Image(name.decode("ascii"), address, size, icon, offset, digest))
+        images.append(Image(name.decode("ascii"), address, size, icon, offset, digest, proof))
         end += size
-    if end != peer.extent:
-        raise ValueError("unexpected bytes after the last firmware")
+    if end != peer.extent or hash_at != len(table):
+        raise ValueError("unexpected bytes after boot catalog or payload")
     return images
 
 
@@ -160,7 +192,39 @@ def verify_payload(image, payload):
     return len(payload) == image.size and hmac.compare_digest(sha256(payload), image.digest)
 
 
-def fetch_image(peer, image, cache=None):
+def read_changed(peer, image, existing):
+    content = bytearray(image.size)
+    changed_from = None
+    downloaded = 0
+    transfer = 0.0
+    scanned = time.perf_counter()
+    verified = 0.0
+    for start in range(0, image.size, SECTOR):
+        end = min(image.size, start + SECTOR)
+        old = existing[start:end]
+        if len(old) != end - start or not hmac.compare_digest(sha256(old), image.sectors[start // SECTOR]):
+            if changed_from is None:
+                changed_from = start
+            continue
+        if changed_from is not None:
+            now = time.perf_counter()
+            verified += now - scanned
+            content[changed_from:start] = peer.read(image.offset + changed_from, start - changed_from)
+            scanned = time.perf_counter()
+            transfer += scanned - now
+            downloaded += start - changed_from
+            changed_from = None
+        content[start:end] = old
+    now = time.perf_counter()
+    verified += now - scanned
+    if changed_from is not None:
+        content[changed_from:] = peer.read(image.offset + changed_from, image.size - changed_from)
+        transfer += time.perf_counter() - now
+        downloaded += image.size - changed_from
+    return bytes(content), transfer, verified, downloaded
+
+
+def stage_payload(peer, image, cache=None, reuse=None):
     cache_path = cache / (image.digest.hex() + ".bin") if cache is not None else None
     if cache_path is not None:
         try:
@@ -172,19 +236,30 @@ def fetch_image(peer, image, cache=None):
             start = time.perf_counter()
             if verify_payload(image, cached):
                 check_image(cached, image.address)
-                return cached, 0, time.perf_counter() - start, True
-    start = time.perf_counter()
-    data = peer.read(image.offset, image.size)
-    transfer = time.perf_counter() - start
+                return cached, Transfer(0, time.perf_counter() - start, 0, image.size, True)
+    if reuse is not None and image.sectors:
+        with reuse.open("rb") as file:
+            file.seek(image.address - XIP_BASE)
+            existing = file.read(image.size)
+        data, transfer, verified, downloaded = read_changed(peer, image, existing)
+    else:
+        start = time.perf_counter()
+        data = peer.read(image.offset, image.size)
+        transfer, verified, downloaded = time.perf_counter() - start, 0.0, image.size
     start = time.perf_counter()
     if not verify_payload(image, data):
         raise ValueError("firmware does not match its trusted SHA-256")
     check_image(data, image.address)
-    verify = time.perf_counter() - start
+    verify = verified + time.perf_counter() - start
     if cache_path is not None:
         cache.mkdir(parents=True, exist_ok=True)
         write_atomic(cache_path, data, replace=True)
-    return data, transfer, verify, False
+    return data, Transfer(transfer, verify, downloaded, image.size - downloaded, False)
+
+
+def fetch_image(peer, image, cache=None):
+    data, transfer = stage_payload(peer, image, cache)
+    return data, transfer.seconds, transfer.verify_seconds, transfer.cache_hit
 
 
 def write_atomic(path, payload, replace=False):
@@ -201,13 +276,15 @@ def write_atomic(path, payload, replace=False):
             pending.unlink(missing_ok=True)
 
 
-def xip_image(base, image, payload):
+def xip_image(base, image, payload, autoboot=False):
     start, directory = APP - XIP_BASE, DIRECTORY - XIP_BASE
     with base.open("rb") as file:
         prefix = file.read(directory + 4)
-    if not prefix.startswith(b"\0" * start + ENTRY_PREFIX) or prefix[directory:] != b"FBL1":
+    magic = prefix[directory:]
+    if not prefix.startswith(b"\0" * start + ENTRY_PREFIX) or magic not in (b"FBL1", b"FBL2"):
         raise ValueError("base must be a fm1-bootmanager emulator image")
-    return prefix[:start] + assemble(prefix[start:directory], [(image.name, image.address, image.icon, payload)])
+    return prefix[:start] + assemble(prefix[start:directory], [(image.name, image.address, image.icon, payload)],
+                                    image.name if autoboot else None, version2=magic == b"FBL2")
 
 
 def main():
@@ -215,6 +292,7 @@ def main():
     commands = ap.add_subparsers(dest="command", required=True)
     pack = commands.add_parser("pack", help="build a Kura publication and print its catalog SHA-256")
     pack.add_argument("archive", type=Path)
+    pack.add_argument("--incremental", action="store_true", help="include authenticated 4 KiB sector hashes")
     pack.add_argument("--image", action="append", nargs=4, required=True, metavar=("NAME", "XIP", "ICON", "BIN"))
     for name in ("list", "stage"):
         operation = commands.add_parser(name)
@@ -227,11 +305,14 @@ def main():
             operation.add_argument("output", type=Path)
             operation.add_argument("--base", type=Path, default=ROOT / "build/fm1-bootmanager_xip.bin")
             operation.add_argument("--cache", type=Path)
+            operation.add_argument("--reuse", type=Path, help="reuse matching sectors from a previously staged XIP image")
+            operation.add_argument("--autoboot", action="store_true", help="boot the staged firmware at power-on")
+            operation.add_argument("--json", action="store_true", help="emit machine-readable staging timings")
     args = ap.parse_args()
     try:
         if args.command == "pack":
             catalog, digest = make_catalog([(name, int(xip, 0), int(icon), Path(path).read_bytes())
-                                            for name, xip, icon, path in args.image])
+                                            for name, xip, icon, path in args.image], args.incremental)
             write_atomic(args.archive, catalog)
             print(digest.hex())
             return
@@ -241,8 +322,9 @@ def main():
         with udp_library(args.kura.resolve()) as lib:
             start = time.perf_counter()
             with publication(lib, args.endpoint, args.window) as peer:
+                connected = time.perf_counter()
                 images = fetch_catalog(peer, expected)
-                catalog_ms = (time.perf_counter() - start) * 1000
+                catalog_ms = (time.perf_counter() - connected) * 1000
                 if args.command == "list":
                     for image in images:
                         print(f"{image.name}\t{image.size} B\tXIP {image.address:#010x}")
@@ -251,13 +333,25 @@ def main():
                 image = next((e for e in images if e.name == args.name), None)
                 if image is None:
                     raise ValueError(f"no firmware named {args.name!r}")
-                data, transfer, verify, hit = fetch_image(peer, image, args.cache)
+                data, transfer = stage_payload(peer, image, args.cache, args.reuse)
                 stage_start = time.perf_counter()
-                write_atomic(args.output, xip_image(args.base, image, data))
+                write_atomic(args.output, xip_image(args.base, image, data, args.autoboot))
                 stage_ms = (time.perf_counter() - stage_start) * 1000
-                print(f"Catalog {catalog_ms:.1f} ms · Firmware {transfer*1000:.1f} ms · "
-                      f"SHA-256 {verify*1000:.2f} ms · Emulator image {stage_ms:.1f} ms")
-                print(f"Firmware bytes from Kura: {0 if hit else len(data)} · UDP retries: {peer.retries()}")
+                connect_ms = (connected - start) * 1000
+                download_ms = transfer.seconds * 1000
+                verify_ms = transfer.verify_seconds * 1000
+                retries = peer.retries()
+                if args.json:
+                    print(json.dumps({"firmware": image.name, "connect_ms": connect_ms,
+                                      "catalog_ms": catalog_ms, "download_ms": download_ms,
+                                      "verify_ms": verify_ms, "stage_ms": stage_ms,
+                                      "download_bytes": transfer.downloaded, "reused_bytes": transfer.reused,
+                                      "cache_hit": transfer.cache_hit, "udp_retries": retries}, sort_keys=True))
+                else:
+                    print(f"Connect {connect_ms:.1f} ms · Catalog {catalog_ms:.1f} ms · Firmware {download_ms:.1f} ms · "
+                          f"SHA-256 {verify_ms:.2f} ms · Emulator image {stage_ms:.1f} ms")
+                    print(f"Firmware bytes from Kura: {transfer.downloaded} · "
+                          f"reused: {transfer.reused} · UDP retries: {retries}")
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         ap.exit(1, f"{exc}\n")
 

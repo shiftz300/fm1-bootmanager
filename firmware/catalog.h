@@ -1,20 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef FM1_BOOTMANAGER_CATALOG_H
 #define FM1_BOOTMANAGER_CATALOG_H
+#include <stddef.h>
 #include <stdint.h>
 
 #define FB_DIRECTORY 0x02005000u
 #define FB_IMAGE_MIN 0x02006000u
 #define FB_IMAGE_END 0x0208D000u
 #define FB_MAX_IMAGES 64u
-#define FB_MAGIC 0x314C4246u /* FBL1 */
+#define FB_MAGIC 0x314C4246u      /* FBL1 */
+#define FB_MAGIC_AUTO 0x324C4246u /* FBL2 */
 
 struct fb_image {
     char name[24];
     uint32_t address, size, crc, icon;
 };
 struct fb_catalog {
-    uint32_t magic, count, crc, reserved;
+    uint32_t magic, count, crc, autoboot;
     struct fb_image images[FB_MAX_IMAGES];
 };
 
@@ -37,8 +39,15 @@ static uint32_t fb_crc32(const void *data, uint32_t size)
  * before either the menu or the early boot path dereferences an image. */
 static int fb_catalog_ok(const struct fb_catalog *c)
 {
-    if (c->magic != FB_MAGIC || c->reserved || c->count > FB_MAX_IMAGES ||
-        fb_crc32(c->images, c->count * sizeof c->images[0]) != c->crc) return 0;
+    if (c->count > FB_MAX_IMAGES) return 0;
+    uint32_t row_bytes = c->count * sizeof c->images[0];
+    if (c->magic == FB_MAGIC) {
+        if (c->autoboot || fb_crc32(c->images, row_bytes) != c->crc) return 0;
+    } else if (c->magic == FB_MAGIC_AUTO) {
+        const uint8_t *policy = (const uint8_t *)c + offsetof(struct fb_catalog, autoboot);
+        if (c->autoboot > c->count ||
+            fb_crc32(policy, sizeof c->autoboot + row_bytes) != c->crc) return 0;
+    } else return 0;
     uint32_t end = FB_IMAGE_MIN;
     for (unsigned i = 0; i < c->count; i++) {
         const struct fb_image *e = &c->images[i];

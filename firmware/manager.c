@@ -9,6 +9,13 @@ static void boot_requested(uint32_t reset_reason);
 #include "platform.c"
 
 #define REQUEST_MAGIC 0x314D4246u
+#define RETURN_MAGIC 0x32524D46u
+#define RESET_COLD 1u
+#define RESET_WATCHDOG 4u
+#define RESET_SOFT 0x40u
+#define BOOT_CHECKSUM 0xBAD00001u
+#define BOOT_WATCHDOG 0xBAD00002u
+#define BOOT_RETURNED 0xBAD00003u
 static volatile struct {
     uint32_t image, inverse, magic;
     uint32_t observed;
@@ -19,10 +26,24 @@ static void boot_requested(uint32_t reset_reason)
 {
     uint32_t index = request.image;
     int pending = request.magic == REQUEST_MAGIC && request.inverse == ~index;
+    int returned = request.magic == RETURN_MAGIC && request.inverse == ~RETURN_MAGIC;
     request.magic = 0;                  /* consume before reading or executing the target */
     request.observed = 0;
-    if (!pending || (reset_reason & 1u && !(reset_reason & (4u | 0x40u)))) return;
-    if (!fb_catalog_ok(catalog) || index >= catalog->count) return;
+    if (returned && (reset_reason & RESET_SOFT)) {
+        request.observed = BOOT_RETURNED;
+        return;
+    }
+    if ((reset_reason & RESET_WATCHDOG) && (!(reset_reason & RESET_SOFT) || !pending)) {
+        request.observed = BOOT_WATCHDOG;
+        return;
+    }
+    if (!fb_catalog_ok(catalog)) return;
+    if (!pending || (reset_reason & RESET_COLD && !(reset_reason & RESET_SOFT))) {
+        /* The emulator's bare app entry can report zero for a cold start. */
+        if ((reset_reason && reset_reason != RESET_COLD) || !catalog->autoboot) return;
+        index = catalog->autoboot - 1;
+    }
+    if (index >= catalog->count) return;
     fm1_input_init();
     uint32_t started = fm1_ticks();
     do {
@@ -33,7 +54,7 @@ static void boot_requested(uint32_t reset_reason)
 
     const struct fb_image *image = &catalog->images[index];
     if (fb_crc32((const void *)(uintptr_t)image->address, image->size) != image->crc) {
-        request.observed = 0xBAD00001u;
+        request.observed = BOOT_CHECKSUM;
         return;
     }
     request.observed = 0xB0070000u | index;
@@ -41,6 +62,9 @@ static void boot_requested(uint32_t reset_reason)
     fm1_irq_off();
     fm1_wdt_feed();
     ((void (*)(uint32_t))(uintptr_t)image->address)(fm1_boot_param());
+    request.inverse = ~RETURN_MAGIC;
+    request.magic = RETURN_MAGIC;
+    fm1_reboot();
 }
 
 static void app_audio(int32_t *out, uint32_t frames)
@@ -108,16 +132,19 @@ static void draw_card(unsigned index, unsigned count)
     card_text(0, 168, 240, label, dim, 1);
 
     lcd_fill(16, 197, 208, 1, dim);
-    card_text(16, 206, 208,
-              request.observed == 0xBAD00001u ? "Image checksum failed" : "Turn SELECT     SEL boot",
-              dim, 1);
+    const char *prompt = "Turn SELECT     SEL boot";
+    if (request.observed == BOOT_CHECKSUM) prompt = "Image checksum failed";
+    else if (request.observed == BOOT_WATCHDOG) prompt = "Watchdog reset";
+    else if (request.observed == BOOT_RETURNED) prompt = "Firmware returned";
+    else if (catalog->autoboot == index + 1) prompt = "AUTO BOOT       SEL boot";
+    card_text(16, 206, 208, prompt, dim, 1);
     lcd_sync();
 }
 
 static void app_main(void)
 {
-    unsigned index = 0;
     unsigned count = fb_catalog_ok(catalog) ? catalog->count : 0;
+    unsigned index = count && catalog->autoboot ? catalog->autoboot - 1 : 0;
     uint32_t previous = fm1_in.buttons;
     draw_card(index, count);
     for (;;) {

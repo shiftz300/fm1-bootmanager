@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from build import DIRECTORY, ROW
+from build import APP, DIRECTORY, ENTRY_PREFIX, ROW, assemble
 
 XIP_BASE = 0x02000000
 MARKER = 0x7FD30
@@ -54,7 +54,38 @@ def exercise(live, image, directory):
     corrupted[catalog + 16] ^= 1
     bad.write_bytes(corrupted)
     assert run(live, bad, directory, select) == (0, 0)
-    print("PASS: menu, two binaries, HOME override and return, corrupted image and catalog")
+    original = image.read_bytes()
+    _, count, _, _ = struct.unpack_from("<4sIII", original, catalog)
+    entries = []
+    for i in range(count):
+        name, address, size, _, icon = ROW.unpack_from(original, catalog + 16 + i * ROW.size)
+        offset = address - XIP_BASE
+        entries.append((name.rstrip(b"\0").decode("ascii"), address, icon, original[offset:offset + size]))
+    autoboot = directory / "autoboot.bin"
+    manager = original[APP - XIP_BASE:catalog]
+    legacy = directory / "legacy.bin"
+    legacy.write_bytes(original[:APP - XIP_BASE] + assemble(manager, entries, version2=False))
+    assert run(live, legacy, directory, select) == (0x464D3101, 0xB0070000)
+    bootable = original[:APP - XIP_BASE] + assemble(manager, entries, "Grid Test")
+    autoboot.write_bytes(bootable)
+    assert run(live, autoboot, directory, "") == (0x464D3102, 0xB0070001)
+    assert run(live, autoboot, directory, "0:HOME,850:HOME^") == (0, 0)
+    assert run(live, autoboot, directory, "1600:HOME,1810:HOME^")[1] == 0
+    corrupted = bytearray(bootable)
+    corrupted[catalog + 12] ^= 1
+    autoboot.write_bytes(corrupted)
+    assert run(live, autoboot, directory, "") == (0, 0)
+    corrupted = bytearray(bootable)
+    corrupted[entries[1][1] - XIP_BASE + 32] ^= 1
+    autoboot.write_bytes(corrupted)
+    assert run(live, autoboot, directory, "") == (0, 0xBAD00001)
+    # The standard startup prefix jumps over its RTS to byte 4. A second
+    # RTS there makes a standalone test entry that returns immediately.
+    payload = (ENTRY_PREFIX + ENTRY_PREFIX[2:]).ljust(32, b"\xff")
+    autoboot.write_bytes(original[:APP - XIP_BASE] +
+                         assemble(manager, [("Returns", entries[0][1], 0, payload)], "Returns"))
+    assert run(live, autoboot, directory, "") == (0, 0xBAD00003)
+    print("PASS: two binaries, offline autoboot, recovery, corrupt image and catalog")
 
 
 if __name__ == "__main__":

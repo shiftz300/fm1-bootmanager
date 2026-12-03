@@ -97,7 +97,7 @@ def load_image(elf, target):
     return bytes(image)
 
 
-def assemble(manager, images):
+def assemble(manager, images, autoboot=None, *, version2=True):
     if len(images) > MAX_IMAGES:
         raise ValueError("Too many firmware entries")
     if len(manager) > DIRECTORY - APP:
@@ -105,7 +105,10 @@ def assemble(manager, images):
     rows, stored = bytearray(), bytearray()
     end = IMAGE_MIN
     names = set()
-    for name, address, icon, payload in sorted(images, key=lambda e: e[1]):
+    boot = 0
+    for index, (name, address, icon, payload) in enumerate(sorted(images, key=lambda e: e[1]), 1):
+        if name == autoboot:
+            boot = index
         encoded = name.encode("ascii")
         if not 1 <= len(encoded) <= 23 or not all(32 <= b <= 126 for b in encoded) or name in names:
             raise ValueError(f"Invalid or duplicate firmware name: {name!r}")
@@ -120,13 +123,22 @@ def assemble(manager, images):
         stored.extend(b"\xff" * (address - end))
         stored.extend(payload)
         end = address + len(payload)
-    catalog = struct.pack("<4sIII", b"FBL1", len(images), zlib.crc32(rows), 0) + rows
+    if autoboot is not None and not boot:
+        raise ValueError(f"No firmware named {autoboot!r} for automatic boot")
+    if version2:
+        checksum = zlib.crc32(struct.pack("<I", boot) + rows)
+        catalog = struct.pack("<4sIII", b"FBL2", len(images), checksum, boot) + rows
+    else:
+        if boot:
+            raise ValueError("Rebuild the boot manager before enabling automatic boot")
+        catalog = struct.pack("<4sIII", b"FBL1", len(images), zlib.crc32(rows), 0) + rows
     layout = manager.ljust(DIRECTORY - APP, b"\xff")
     return layout + (catalog.ljust(IMAGE_MIN - DIRECTORY, b"\xff") + stored if images else catalog)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--autoboot", metavar="NAME", help="boot this firmware automatically at power-on")
     parser.add_argument("--demo", action="store_true", help="add two example standalone applications")
     parser.add_argument("--image", action="append", nargs=3, metavar=("NAME", "XIP", "ELF"), default=[],
                         help="add an application that has been linked for the given XIP address")
@@ -155,7 +167,7 @@ def main():
             images.append((name, address, 0, load_image(Path(path), address)))
         for name, place, path in args.bin:
             images.append((name, int(place, 0), 0, Path(path).read_bytes()))
-        image = assemble(manager, images)
+        image = assemble(manager, images, args.autoboot)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"build: {exc}\n")
     xip = OUTPUT / "fm1-bootmanager_xip.bin"

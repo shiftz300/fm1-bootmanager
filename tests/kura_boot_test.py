@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import heapq
+import json
 from pathlib import Path
 import selectors
 import socket
@@ -18,7 +19,8 @@ from emulator_test import run
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from kura_boot import fetch_catalog, fetch_image, make_catalog, publication, udp_library, xip_image
+from build import APP, DIRECTORY, assemble
+from kura_boot import SECTOR, XIP_BASE, fetch_catalog, fetch_image, make_catalog, publication, udp_library, xip_image
 
 WIRE = struct.Struct(">4sIQQII")
 
@@ -155,6 +157,60 @@ def exercise(kura, worker, live, temp):
         assert staged.read_bytes() == xip_image(ROOT / "build/fm1-bootmanager_xip.bin", wave_entry, result)
         assert run(live, staged, temp, "1000:3,1080:3^") == (0x464D3101, 0xB0070000)
         print("Downloaded firmware launched in fm1-live")
+
+
+    compact = (ROOT / "build/fm1-bootmanager_xip.bin").read_bytes()
+    prefix = APP - XIP_BASE
+    manager = compact[prefix:DIRECTORY - XIP_BASE]
+    legacy = temp / "legacy-base.bin"
+    legacy.write_bytes(compact[:prefix] + assemble(manager, [], version2=False))
+    assert xip_image(legacy, wave_entry, wave)[DIRECTORY - XIP_BASE:][:4] == b"FBL1"
+    try:
+        xip_image(legacy, wave_entry, wave, autoboot=True)
+    except ValueError as exc:
+        assert "Rebuild the boot manager" in str(exc)
+    else:
+        raise AssertionError("automatic boot was staged with a legacy base")
+
+    # Two adjacent changed sectors and a new partial tail. Every saved byte
+    # still has to match the new catalog's per-sector SHA-256.
+    updated = bytearray(wave + b"tail" * 9)
+    updated[SECTOR + 13] ^= 0x80
+    updated[2 * SECTOR + 17] ^= 0x01
+    delta, delta_digest = make_catalog([("Wave Test", wave_entry.address, 0, updated),
+                                        ("Grid Test", 0x02040000, 1, grid)], incremental=True)
+    archive.write_bytes(delta)
+    newest = temp / "delta-stage.bin"
+    with serve(worker, archive) as (endpoint, relay):
+        cmd = [sys.executable, ROOT / "tools/kura_boot.py", "stage", endpoint, "Wave Test", newest,
+               "--kura", kura, "--catalog-sha256", delta_digest.hex(), "--reuse", staged,
+               "--json", "--autoboot"]
+        profile = json.loads(subprocess.check_output(cmd, text=True))
+        assert profile["download_bytes"] == 2 * SECTOR + 36
+        assert profile["reused_bytes"] == len(updated) - profile["download_bytes"]
+        assert all(profile[key] >= 0 for key in
+                   ("connect_ms", "catalog_ms", "download_ms", "verify_ms", "stage_ms"))
+        with udp_library(kura) as lib, publication(lib, endpoint, 6) as peer:
+            new_entry = fetch_catalog(peer, delta_digest)[0]
+        expected = xip_image(ROOT / "build/fm1-bootmanager_xip.bin", new_entry, updated, autoboot=True)
+        assert newest.read_bytes() == expected
+        payload_requests = {(off, n) for _, op, _, off, _, n in relay.requests
+                            if op == 3 and off >= new_entry.offset}
+        assert all((new_entry.offset + SECTOR <= off and off + n <= new_entry.offset + 3 * SECTOR)
+                   or (off == new_entry.offset + len(wave) and n == 36) for off, n in payload_requests)
+        assert sum(n for _, n in payload_requests) == 2 * SECTOR + 36
+        print(f"Incremental stage fetched {profile['download_bytes']} B and reused {profile['reused_bytes']} B")
+    if live is not None:
+        assert run(live, newest, temp, "") == (0x464D3101, 0xB0070000)
+
+    broken = bytearray(delta)
+    broken[new_entry.offset + SECTOR + 13] ^= 0x80
+    archive.write_bytes(broken)
+    unavailable = temp / "corrupt-delta.bin"
+    with serve(worker, archive) as (endpoint, _):
+        cmd[3], cmd[5] = endpoint, unavailable
+        rejected = subprocess.run(cmd, capture_output=True, text=True)
+        assert rejected.returncode and "trusted SHA-256" in rejected.stderr and not unavailable.exists()
 
 
 if __name__ == "__main__":
