@@ -12,7 +12,11 @@ typedef struct {               /* proportional, see tools/gen_font.py */
     const uint16_t *off;       /* byte offset of each glyph */
     const uint8_t *data;
 } felucca_font_t;
+#ifdef FELUCCA_FIXED_SMALL_FONT
+#include "netboot_font.h"
+#else
 #include "felucca_font.h"
+#endif
 
 #ifndef CV_MAX
 #define CV_MAX (240u * 124u)      /* the graph strip is 240 x 124 */
@@ -134,20 +138,45 @@ static uint32_t glyph(const felucca_font_t *f, uint32_t ch)
     return ch - f->first;
 }
 
-/* text in colour c (the glyphs: 1 bit per pixel, MSB first, tools/font_1bpp.py); returns the end x */
+#ifdef FELUCCA_FIXED_SMALL_FONT
+static uint32_t font_nibble(const uint8_t *data, uint32_t at)
+{
+    return (data[at >> 1] >> ((1u - (at & 1u)) * 4u)) & 15u;
+}
+#endif
+
+/* Text in colour c, 1 bit per pixel, MSB first. Returns the end x. */
 static int32_t cv_text(int32_t x, int32_t y, const felucca_font_t *f, const char *s, uint16_t c)
 {
     for (; *s; s++) {
-        uint32_t gi = glyph(f, (uint8_t)*s), gx, gy, w, bpr;
-        const uint8_t *gd;
-        w = f->bw[gi];
-        bpr = (w + 7u) / 8u;
-        gd = f->data + f->off[gi];
-        for (gy = 0; gy < f->h; gy++)
-            for (gx = 0; gx < w; gx++)
-                if (gd[gy * bpr + gx / 8u] >> (7u - (gx & 7u)) & 1u)
+        uint32_t gi = glyph(f, (uint8_t)*s);
+#ifdef FELUCCA_FIXED_SMALL_FONT
+        uint32_t at = f->off[gi] & 0xfffu;
+        const uint32_t end = f->off[gi + 1] & 0xfffu;
+        int32_t gy = y + (int32_t)(f->off[gi] >> 12);
+        while (at < end) {
+            uint32_t code = font_nibble(f->data, at++);
+            uint32_t bits;
+            if (code == 15u) {
+                bits = font_nibble(f->data, at) << 4 | font_nibble(f->data, at + 1);
+                at += 2;
+            } else {
+                bits = FONT_S_ROWS[code];
+            }
+            for (unsigned gx = 0; bits; gx++, bits = (bits << 1) & 0xffu)
+                if (bits & 0x80u) cv_pset(x + (int32_t)gx, gy, c);
+            gy++;
+        }
+        x += 8;
+#else
+        uint32_t w = f->bw[gi], bpr = (w + 7u) / 8u;
+        const uint8_t *data = f->data + f->off[gi];
+        for (unsigned gy = 0; gy < f->h; gy++)
+            for (unsigned gx = 0; gx < w; gx++)
+                if (data[gy * bpr + gx / 8u] >> (7u - (gx & 7u)) & 1u)
                     cv_pset(x - f->pad + (int32_t)gx, y + (int32_t)gy, c);
         x += f->adv[gi];
+#endif
     }
     return x;
 }
@@ -155,8 +184,14 @@ static int32_t cv_text(int32_t x, int32_t y, const felucca_font_t *f, const char
 static int32_t text_w(const felucca_font_t *f, const char *s)
 {
     int32_t w = 0;
-    for (; *s; s++)
+    (void)f;
+    for (; *s; s++) {
+#ifdef FELUCCA_FIXED_SMALL_FONT
+        w += 8;
+#else
         w += f->adv[glyph(f, (uint8_t)*s)];
+#endif
+    }
     return w;
 }
 

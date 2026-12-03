@@ -2,6 +2,7 @@
 /* Application-level recovery, not a second firmware bank. The intact app's
  * startup, RAM flash driver and USB stack are still required. TIMER5, audio,
  * settings, samples, projects, editor and normal UI are never started here. */
+#if FELUCCA_OTA
 static uint32_t recovery_last, recovery_fraction, recovery_usb_last;
 
 static void recovery_poll(void)
@@ -38,6 +39,8 @@ static void recovery_step(void)
     }
 }
 
+#endif
+
 /* the platform's first look at the keys (50 ms): on a real FM-1 it can miss OCT- (FM-1 SID on Dinghy,
  * 2026-10-24; fm1-dock's boot hook, 2026-10-25), so fm1-dock looks again while it starts (dock.c
  * rescue_late: OCT- held in its first 600 ms), as FM-1 SID's own 400 ms look, which saw it on the chip */
@@ -55,6 +58,7 @@ static int recovery_key(void)
 
 static void recovery_main(void)
 {
+#if FELUCCA_OTA
     recovery_active = 1;
     bootguard.pending = 2;                   /* WDT/exception here falls back to ROM */
     recovery_last = recovery_usb_last = fm1_ticks();
@@ -71,4 +75,9 @@ static void recovery_main(void)
     lcd_sync();
     usb_start();
     for (;;) recovery_step();
+#else
+    /* A read-only image recovers through the chip's USB download mode. */
+    bootguard_clear(&bootguard);
+    fm1_enter_uboot();
+#endif
 }

@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use fm1_soc::machine::{Machine, Options};
+use fm1_soc::{Ram, CPU_HZ, FLASH_SIZE};
+
+const MAIN_SRAM_BYTES: usize = 512 * 1024;
+
+pub fn boot_manager(flash: &[u8], entry: u32) -> Machine {
+    assert_eq!(flash.len(), FLASH_SIZE, "FM-1 requires a 1 MiB SPI NOR image");
+    let mut machine = Machine::from_image(
+        Vec::new(),
+        entry,
+        &Options {
+            mhz: CPU_HZ / 1_000_000,
+            ram_size: MAIN_SRAM_BYTES,
+            strict: true,
+            lcd_timed: true,
+            skip_idle: false,
+            ..Options::default()
+        },
+    );
+    // Hardware probes did not find either of these upstream emulator banks
+    // available as ordinary SRAM on the FM-1.
+    machine.soc.ovl = Ram::new(0);
+    machine.soc.sram2 = Ram::new(0);
+    machine.soc.restore_flash(flash);
+    machine
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_only_fm1_memory_and_timing() {
+        let machine = boot_manager(&vec![0xff; FLASH_SIZE], 0x0200_0120);
+        assert_eq!(machine.soc.ram.len(), MAIN_SRAM_BYTES);
+        assert_eq!(machine.soc.flash.mem.len(), 1024 * 1024);
+        assert!(machine.soc.ovl.is_empty() && machine.soc.sram2.is_empty());
+        assert_eq!(machine.soc.periph.hz / machine.soc.periph.cycle_ticks, 240_000_000);
+        assert!(machine.soc.lcd_timed);
+        assert!(!machine.cpu.jit_on);
+    }
+}

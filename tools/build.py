@@ -59,7 +59,7 @@ def compile_app(name, source, address, end, define=(), optimization="-Os"):
     return elf
 
 
-def load_image(elf, target):
+def load_image(elf, target, end=IMAGE_END):
     header = elf.read_bytes()[:52]
     if len(header) != 52 or header[:7] != b"\x7fELF\x01\x01\x01":
         raise ValueError(f"{elf} is not a little-endian 32-bit ELF")
@@ -68,25 +68,26 @@ def load_image(elf, target):
         raise ValueError(f"{elf} must be a pi32v2 executable")
     if address != target:
         raise ValueError(f"{elf} entry is {address:#010x}, expected {target:#010x}")
-    # Serialize only initialized, flash-resident load sections in their LMA order.
+    # Serialize only initialized sections in their LMA order.
     sections = (".text", ".ram_text", ".c1_text", ".data")
     headers = tool("common/bin/objdump", "-h", elf, capture=True)
     installed = {}
     for ln in headers.splitlines():
         fields = ln.split()
-        if len(fields) == 6 and fields[0].isdigit() and fields[5] in ("TEXT", "DATA"):
+        if len(fields) in (5, 6) and fields[0].isdigit() and fields[-1] in ("TEXT", "DATA"):
             if fields[1] not in sections:
                 raise ValueError(f"{elf}: unsupported initialized section {fields[1]}")
-            installed[fields[1]] = (int(fields[2], 16), int(fields[4], 16))
+            # llvm-objdump omits the LMA column when it matches the VMA for every section.
+            installed[fields[1]] = (int(fields[2], 16), int(fields[-2], 16))
     image = bytearray()
     for section in sections:
         size, load = installed.get(section, (0, 0))
         if not size:
             continue
         offset = load - address
-        if offset < len(image) or offset + size > IMAGE_END - address:
+        if offset < len(image) or offset + size > end - address:
             raise ValueError(f"{elf}: invalid {section} load address")
-        dest = OUTPUT / "section.bin"
+        dest = elf.with_suffix(".section.bin")
         tool("common/bin/objcopy", "-O", "binary", "-j", section, elf, dest)
         image.extend(b"\xff" * (offset - len(image)))
         image.extend(dest.read_bytes())

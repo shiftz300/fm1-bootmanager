@@ -66,7 +66,11 @@ bootguard_t bootguard __attribute__((section(".noinit")));
 static volatile uint32_t fm1_ms;                /* milliseconds since power-on (TIMER5) */
 
 #define RING_PUBLISH() __asm__ volatile("" ::: "memory")
+#if defined(FELUCCA_SINGLE_CORE)
+#include "fm1_cpu1.h"
+#else
 #include "cpu1.c"
+#endif
 #include "libc.c"
 #include "lcd.c"
 #ifndef CV_MAX
@@ -77,7 +81,12 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #define FS 44100u                               /* the sample rate */
 #define HALF_FRAMES 256u                        /* I2S half buffer: 5.8 ms (as sloopDX: the USB audio band is set for it) */
 #define HALF_WORDS (HALF_FRAMES * 2u)
+#ifndef FELUCCA_OTA
 #define FELUCCA_OTA 1
+#endif
+#ifndef FELUCCA_START_AUDIO
+#define FELUCCA_START_AUDIO 1
+#endif
 #define FELUCCA_CDC 0
 #ifndef FELUCCA_UAC
 #define FELUCCA_UAC 1
@@ -121,6 +130,7 @@ static int st_read(uint32_t off, void *dst, uint32_t n)
     return 0;
 }
 
+#if FELUCCA_OTA
 static uint8_t recovery_active;
 #if BOARD_SMK37
 #define OTA_IDENTITY (recovery_active ? SMK_MODEL "_000" : FELUCCA_ID)
@@ -174,6 +184,7 @@ static void ota_commit(const uint8_t *parm)
     fm1_delay_ms(30);
     fm1_enter_update(parm);
 }
+#endif
 #include "recovery.c"
 
 /* ---- settings: [magic][length][crc32] then the bytes; settings_save erases the sector (~50 ms with
@@ -234,7 +245,9 @@ static void midi_send(uint32_t st, uint32_t d1, uint32_t d2)   /* from the main 
 
 /* ---- the timer: 10 kHz key scan, milliseconds, USB at 2 kHz. It outranks the audio ISR; nested in a
  * render it only scans, counts and feeds the USB audio stream (as sloopDX main.c) */
+#if FELUCCA_START_AUDIO
 static volatile uint8_t in_audio;
+#endif
 void fm1_timer5_irq(void)
 {
     static uint32_t sub, owed, last, acc;
@@ -251,6 +264,7 @@ void fm1_timer5_irq(void)
         owed = 1;
     if (++sub == 10u)
         sub = 0;
+#if FELUCCA_START_AUDIO
     if (in_audio) {
 #if FELUCCA_UAC
         if (usb_due)
@@ -258,6 +272,7 @@ void fm1_timer5_irq(void)
 #endif
         return;
     }
+#endif
     if (owed) {
         usb_poll();
 #ifdef APP_T5_POLL
@@ -271,12 +286,13 @@ extern void isr_timer5(void);
 /* ---- the sound: ALNK0 I2S, two halves; the app renders, the MASTER knob scales (and the app's level: fm1-dock's
  * MIDI CC 7), Q15 -> 24 bit (-6 dBFS ceiling). A change of the two is spread over the block, a step per frame: a
  * controller's jump (CC 7 127 -> 0) does not click. */
+static void app_main(void);
+#if FELUCCA_START_AUDIO
 static int32_t abuf[2u * HALF_WORDS] __attribute__((aligned(4)));
 static volatile int32_t master_q12 = 2048;
 static uint32_t master_k10 = 0xFFFFu;           /* the pot as read, 0..1023 (0xFFFF: not yet) */
 static volatile int32_t app_vol_q12 = 4096;     /* the app's level on the knob's, Q12 (4096: as the knob alone) */
 static void app_audio(int32_t *out, uint32_t n);
-static void app_main(void);
 
 #if HALF_FRAMES != 256u
 #error "the gain's ramp steps 1/256 of the change a frame"
@@ -319,6 +335,7 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
     in_audio = 0;
 }
 extern void isr_alnk0(void);
+#endif
 
 /* ---- the main loop's duties: watchdog, USB, the installer's update request, the MASTER knob */
 #ifdef APP_SYSEX
@@ -326,8 +343,6 @@ static int APP_SYSEX(const uint8_t *p, uint32_t n);
 #endif
 static void platform_poll(void)
 {
-    static int32_t knob_avg = 512 * 16;
-    int32_t a;
     fm1_wdt_feed();
     usb_retry(fm1_ms);
 #ifdef APP_SYSEX
@@ -338,6 +353,7 @@ static void platform_poll(void)
             ota_frame_done();                   /* the app's own SysEx: not the updater's */
     }
 #endif
+#if FELUCCA_OTA
     ota_service();
     if (usb.ota_req) {
         usb.ota_req = 0;
@@ -348,6 +364,7 @@ static void platform_poll(void)
         if (flash_ok)
             ota_session();                      /* returns only if nothing was committed */
     }
+#endif
     if (usb.uboot_req) {
 #ifdef LCD_MIRROR
         lcd_mi = 0;
@@ -363,6 +380,9 @@ static void platform_poll(void)
     }
     if (fm1_ms >= 30000u && bootguard.pending)
         bootguard_clear(&bootguard);            /* 30 s up: this firmware boots */
+#if FELUCCA_START_AUDIO
+    static int32_t knob_avg = 512 * 16;
+    int32_t a;
 #if BOARD_SMK37
     a = fm1_adc_read(FM1_ADC_MASTER);           /* (K1, an endless knob, as the pot) */
 #else
@@ -375,6 +395,7 @@ static void platform_poll(void)
         master_q12 = (int32_t)((k10 * k10) >> 8);
         master_k10 = k10;
     }
+#endif
 }
 
 #ifdef APP_FAULT_HOOK
@@ -443,15 +464,22 @@ void fm1_cstart(void)
     fm1_boot.p3_rst = (uint8_t)p3;
     if (boot_mode == BOOT_RECOVERY || recovery_key())
         recovery_main();                        /* OCT- at power-on: the USB rescue */
+#if FELUCCA_OTA
     flash_ok = FL_JEDEC_OK(flash_id = FL_FAR(fl_jedec_ram)());
     ota_boot_cleanup();
+#endif
     lcd_init();
     lcd_fill(0, 0, 240, 240, C_BLACK);
     fm1_input_init();
+#if FELUCCA_START_AUDIO
     fm1_adc_init();
-    cpu1_boot();                                /* the second core: before the audio and the timers (X0X: started
-                                                 * later it never reaches its entry); if it does not answer, one core */
+#endif
+#if !defined(FELUCCA_SINGLE_CORE) && (!defined(FELUCCA_START_CORE1) || FELUCCA_START_CORE1)
+    cpu1_boot();                                /* the core starts before audio and timers */
+#endif
+#if FELUCCA_START_AUDIO
     fm1_audio_init(abuf, HALF_WORDS, isr_alnk0, 3);   /* (abuf is zero: .bss) */
+#endif
 #ifdef APP_EARLY_INIT
     APP_EARLY_INIT();                           /* the app's own peripherals, before the timer runs */
 #endif

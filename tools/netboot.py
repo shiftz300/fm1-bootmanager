@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Build FM-1 RAM firmware, a Kura catalog, and an XIP launcher."""
+
+import argparse
+from collections import Counter
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+
+from build import APP, ENTRY_PREFIX, PLATFORM, ROOT, load_image, tool
+
+OUT = ROOT / "build" / "netboot"
+LAYOUT = (ROOT / "firmware/netboot_layout.h").read_text()
+HEADER = struct.Struct("<4s5I32s2I")
+CATALOG_PREFIX = struct.Struct("<4sI16s")
+CATALOG_ROW = struct.Struct("<24s32s32s")
+TEST_OBJECT_KEY = bytes(range(32))
+TEST_CATALOG_KEY = bytes(range(32, 64))
+
+
+def constant(name):
+    return int(re.search(r"^#define " + name + r"\s+(0x[\dA-Fa-f]+|\d+)u", LAYOUT, re.M)[1], 0)
+
+
+LOAD = constant("NB_LOAD_MIN")
+END = constant("NB_RAM_END")
+XIP_END = 0x0200A000
+BASE = constant("NB_SRAM_BASE")
+BOARD = constant("NB_BOARD_FM1")
+ABI = constant("NB_ABI_FELUCCA")
+ICON_SIDE = constant("NB_ICON_SIDE")
+ICON_COLORS = constant("NB_ICON_COLORS")
+ICON_KEY_BYTES = constant("NB_ICON_KEY_BYTES")
+CATALOG_TAG = constant("NB_CATALOG_TAG")
+CATALOG_HEADER = constant("NB_CATALOG_HEADER")
+CATALOG_PAGE_ROWS = constant("NB_CATALOG_PAGE_ROWS")
+CATALOG_PAGE_BYTES = constant("NB_CATALOG_PAGE_BYTES")
+CATALOG_OBJECT_MAX = 16 << 20  # Kura v0.2 KURA_OBJECT_MAX.
+CATALOG_MAX = ((CATALOG_OBJECT_MAX - CATALOG_HEADER) // CATALOG_PAGE_BYTES) * CATALOG_PAGE_ROWS
+assert HEADER.size == constant("NB_HEADER_BYTES")
+assert CATALOG_PREFIX.size + CATALOG_TAG == CATALOG_HEADER
+assert CATALOG_ROW.size == constant("NB_CATALOG_ROW")
+assert CATALOG_PAGE_ROWS * CATALOG_ROW.size + CATALOG_TAG == CATALOG_PAGE_BYTES
+
+
+def compile_image(name, source, address, script, headers=(), extra=(), flags=(), *, end=None):
+    work = OUT / name
+    work.mkdir(parents=True, exist_ok=True)
+    linker = work / "app.ld"
+    limit = end if end is not None else XIP_END if script == "netboot.ld" else END
+    linker.write_text((PLATFORM / script).read_text().replace("@NB_LOAD_MIN@", f"{LOAD:#x}")
+                      .replace("@NB_RAM_END@", f"{END:#x}")
+                      .replace("@NB_XIP_START@", f"{address:#x}")
+                      .replace("@NB_XIP_SIZE@", f"{limit - address:#x}"))
+    paths = [PLATFORM / "crt0.S", *[PLATFORM / "hal" / (name + ".S")
+             for name in ("fm1_vec", "fm1_isr", "fm1_cpu1")], source, *extra]
+    include = [PLATFORM / d for d in ("src", "hal", "gen")]
+    opts = ["-Oz", "-ffreestanding", "-fno-builtin", "-ffunction-sections", "-fdata-sections",
+            "-Wno-unused-function", "-DFL_RANGE_OK(off,n)=0", *flags,
+            *[f"-I{p}" for p in (*include, *headers)]]
+    objects = []
+    for index, path in enumerate(paths):
+        obj = work / f"{index}-{path.stem}.o"
+        tool("pi32v2/bin/clang", "-target", "pi32v2", *opts, "-c", path, "-o", obj)
+        objects.append(obj)
+    elf = work / "app.elf"
+    tool("pi32v2/bin/ld", "--gc-sections", f"--Map={work / 'app.map'}",
+         "-e", "_start", "-T", linker, *objects, "-o", elf)
+    return load_image(elf, address, limit)
+
+
+def pack(payload):
+    if not (32 <= len(payload) <= END - LOAD and len(payload) % 4 == 0 and payload.startswith(ENTRY_PREFIX)):
+        raise ValueError("RAM target exceeds its load window or lacks the FM-1 entry prefix")
+    return HEADER.pack(b"KRB1", BOARD, LOAD, LOAD, len(payload), ABI,
+                       hashlib.sha256(payload).digest(), 0, 0) + payload
+
+
+def inspect(image):
+    if len(image) < HEADER.size:
+        raise ValueError("Truncated RAM image")
+    tag, board, at, entry, n, abi, digest, r0, r1 = HEADER.unpack_from(image)
+    if (tag != b"KRB1" or board != BOARD or abi != ABI or r0 or r1 or not LOAD <= at < END or
+            at % 4 or at != entry or n < 32 or n % 4 or n > END - at or len(image) != HEADER.size + n):
+        raise ValueError("Invalid RAM image header")
+    if hashlib.sha256(image[HEADER.size:]).digest() != digest or not image[HEADER.size:].startswith(ENTRY_PREFIX):
+        raise ValueError("RAM image does not match its SHA-256 or entry prefix")
+    return hashlib.sha256(image[:HEADER.size]).digest()
+
+
+def object_name(name):
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", name):
+        raise ValueError(f"Invalid Kura object name: {name!r}")
+    return name
+
+
+def read_key(hex_key, label):
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", hex_key):
+        raise ValueError(f"{label} needs 64 hexadecimal digits")
+    return bytes.fromhex(hex_key)
+
+
+def inspect_file(path):
+    with path.open("rb") as file:
+        return inspect(file.read(HEADER.size + END - LOAD + 1))
+
+
+def pack_catalog(entries, key):
+    if len(entries) > CATALOG_MAX or len(key) != 32:
+        raise ValueError("Invalid catalog entry count or key length")
+    rows = bytearray()
+    names, objects = set(), set()
+    for title, name, manifest in entries:
+        encoded = title.encode("ascii")
+        if not 1 <= len(encoded) <= 23 or not all(32 <= c < 127 for c in encoded) or not title.strip():
+            raise ValueError(f"Firmware title must contain 1–23 printable ASCII characters: {title!r}")
+        if title in names or name in objects:
+            raise ValueError(f"Duplicate firmware title or Kura object: {title!r}, {name!r}")
+        names.add(title)
+        objects.add(name)
+        rows += CATALOG_ROW.pack(encoded, object_name(name).encode("ascii"), manifest)
+    prefix = CATALOG_PREFIX.pack(b"KRC2", len(entries), os.urandom(16))
+    catalog = bytearray(prefix + hmac.digest(key, prefix, "sha256"))
+    page_body = CATALOG_PAGE_BYTES - CATALOG_TAG
+    for index, offset in enumerate(range(0, len(rows), page_body)):
+        page = rows[offset:offset + page_body].ljust(page_body, b"\0")
+        catalog += page + hmac.digest(key, prefix + struct.pack("<I", index) + page, "sha256")
+    return catalog
+
+
+def icon_key(manifest):
+    return f"icon-{manifest[:ICON_KEY_BYTES].hex()}"
+
+
+def pack_icon(image_path, manifest, key):
+    from PIL import Image, ImageOps
+
+    with Image.open(image_path) as source:
+        source = ImageOps.exif_transpose(source).convert("RGBA")
+        source.thumbnail((ICON_SIDE, ICON_SIDE), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (ICON_SIDE, ICON_SIDE), (9, 18, 24))
+    canvas.paste(source, ((ICON_SIDE - source.width) // 2, (ICON_SIDE - source.height) // 2), source)
+    indexed = canvas.quantize(colors=ICON_COLORS, dither=Image.Dither.NONE)
+    palette = indexed.getpalette()
+    colors = [(palette[i] >> 3) << 11 | (palette[i + 1] >> 2) << 5 | palette[i + 2] >> 3
+              for i in range(0, ICON_COLORS * 3, 3)]
+    pixels = bytes(indexed.tobytes())
+    packed = bytes((a << 4) | b for a, b in zip(pixels[::2], pixels[1::2]))
+    wire = b"ICN1" + manifest + struct.pack(f"<{ICON_COLORS}H", *colors) + packed
+    return wire + hmac.digest(key, wire, "sha256")
+
+
+def c_bytes(data):
+    return "{" + ", ".join(f"0x{c:02x}" for c in data) + "}"
+
+
+def build_community(name, dock):
+    module = dock / "modules" / name
+    headers = (dock / "firmware/dock", dock / "modules/lib", module, module / "engine")
+    if name == "scintilla":
+        extra = (module / "sc_module.c", module / "engine/sc_synth.c", module / "engine/sc_voice.c")
+        flags = ("-O2", "-DHB_MODULE", "-DSC_LANES=2")
+    else:
+        extra = (module / "cs1_module.c",)
+        flags = ("-O2",)
+    return compile_image(name, ROOT / "examples/netboot_dock_synth.c", LOAD, "netboot_synth.ld",
+                         headers, extra, flags)
+
+
+def write_launcher_font(path):
+    source = (PLATFORM / "gen" / "felucca_font.h").read_text()
+    fields = re.search(r"FONT_S\s*=\s*\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),", source)
+    if not fields or tuple(map(int, fields.groups())) != (16, 2, 32, 126):
+        raise ValueError("Unexpected small font metrics")
+
+    def numbers(name):
+        match = re.search(r"FONT_S_" + name + r"\[\d+\]\s*=\s*\{([^}]+)\}", source)
+        if not match:
+            raise ValueError(f"Missing small font {name}")
+        return [int(value.strip(), 0) for value in match[1].split(",") if value.strip()]
+
+    data = bytes(numbers("DATA"))
+    if (len(data) != 95 * 32 or numbers("ADV") != [8] * 95 or numbers("BW") != [12] * 95 or
+            numbers("OFF") != list(range(0, len(data), 32))):
+        raise ValueError("Unexpected small font glyph layout")
+    rows = bytearray()
+    for offset in range(0, len(data), 2):
+        bits = int.from_bytes(data[offset:offset + 2], "big")
+        # Retain the pen's eight columns. The original draws the first bit two pixels left of the pen.
+        if bits & 0xC03F:
+            raise ValueError("A small font glyph draws outside its eight-column cell")
+        rows.append(bits >> 6)
+    cells = [cell.strip(b"\0") for cell in (rows[i:i + 16] for i in range(0, len(rows), 16))]
+    common = [row for row, _ in Counter(b"".join(cells)).most_common(15)]
+    index = {row: i for i, row in enumerate(common)}
+    # Index entries store the first visible row and the start in the nibble stream.
+    # Codes 0..14 refer to frequent rows; 15 is followed by a literal byte.
+    nibbles, offsets = [], []
+    for glyph, cell in enumerate(cells):
+        first = rows[glyph * 16:(glyph + 1) * 16].find(cell)
+        offsets.append(len(nibbles) | (first << 12))
+        for row in cell:
+            if row in index:
+                nibbles.append(index[row])
+            else:
+                nibbles.extend((15, row >> 4, row & 15))
+    offsets.append(len(nibbles))
+    if len(nibbles) >= 4096:
+        raise ValueError("Compact small font offset overflow")
+    if len(nibbles) % 2:
+        nibbles.append(0)
+    encoded = [hi << 4 | lo for hi, lo in zip(nibbles[::2], nibbles[1::2])]
+    pixel_rows = ["    " + ", ".join(f"0x{byte:02x}" for byte in encoded[i:i + 16]) + ","
+                  for i in range(0, len(encoded), 16)]
+    glyph_offsets = ["    " + ", ".join(f"0x{offset:04x}" for offset in offsets[i:i + 8]) + ","
+                     for i in range(0, len(offsets), 8)]
+    path.write_text(
+        "static const uint8_t FONT_S_ROWS[] = {" + ", ".join(map(str, common)) + "};\n"
+        "static const uint8_t FONT_S_DATA[] = {\n" + "\n".join(pixel_rows) +
+        "\n};\nstatic const uint16_t FONT_S_OFF[] = {\n" + "\n".join(glyph_offsets) +
+        "\n};\nstatic const felucca_font_t FONT_S = "
+        "{.h = 16, .first = 32, .last = 126, .off = FONT_S_OFF, .data = FONT_S_DATA};\n"
+    )
+
+
+def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_region=None):
+    test = config is None
+    radio = not test and not local_emu
+    dk = dock / "modules/kura"
+    if not (dk / "kura_auth.c").is_file() or (radio and not (dk / "net.c").is_file()):
+        raise ValueError("--dock needs an FM1 Dock checkout with the Kura port")
+    values = {} if test else json.loads(config.read_text())
+    key = TEST_OBJECT_KEY if test else read_key(values["object_key"], "Kura object session key")
+    fields = [f"static const uint8_t nb_object_key[32] = {c_bytes(key)};"]
+    if catalog:
+        catalog_key = TEST_CATALOG_KEY if test else read_key(values["catalog_key"], "Catalog key")
+        if catalog_key == key:
+            raise ValueError("Use a separate key for catalog authentication")
+        fields += [f"static const char nb_catalog_object[] = {json.dumps(object_name(catalog))};",
+                   f"static const uint8_t nb_catalog_key[32] = {c_bytes(catalog_key)};"]
+    else:
+        obj = object_name("fm1-netboot" if test else values["object"])
+        fields += [f"static const char nb_object[] = {json.dumps(obj)};",
+                   f"static const uint8_t nb_manifest_sha[32] = {c_bytes(inspect_file(image))};"]
+    profile = "local" if local_emu else "usb" if test else "wifi"
+    config_dir = OUT / profile
+    config_dir.mkdir(parents=True, exist_ok=True)
+    write_launcher_font(config_dir / "netboot_font.h")
+    if radio:
+        host, port = ipaddress.IPv4Address(values["host"]), values["port"]
+        ssid, password = values["ssid"].encode(), values["password"].encode()
+        if (not 0 < len(ssid) <= 32 or b"\0" in ssid or not 8 <= len(password) <= 64 or b"\0" in password or
+                (len(password) == 64 and not re.fullmatch(b"[a-fA-F0-9]{64}", password)) or
+                type(port) is not int or not 1 <= port <= 65535 or
+                int(host) >> 24 in (0, 127) or int(host) >> 24 >= 224):
+            raise ValueError("Invalid Wi-Fi or IPv4 configuration")
+        fields += [f"#define NB_IP {int(host):#010x}u", f"#define NB_PORT {port}u",
+                   f"static const char nb_ssid[] = {c_bytes(ssid + bytes(1))};",
+                   f"static const char nb_password[] = {c_bytes(password + bytes(1))};"]
+    hdr = config_dir / "netboot_config.h"
+    # Generated configuration belongs only to this build. The normal manager never links it.
+    with open(hdr, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+        f.write("\n".join(fields) + "\n")
+    extra = [kura / "core/object_client.c", dk / "kura_auth.c"]
+    if radio:
+        (config_dir / "ble_rf_tables.h").write_bytes((PLATFORM / "hal/ble_rf_tables_v15.h").read_bytes())
+        extra += [kura / "ports/fm1/object_io.c", dk / "net.c", dock / "firmware/src/ble/ble_vm.c"]
+    flags = []
+    if local_emu:
+        flags.append("-DNETBOOT_LOCAL_EMU")
+    elif test:
+        flags.append("-DNETBOOT_USB_TEST")
+    if catalog:
+        flags.append("-DNETBOOT_CATALOG")
+    start, end, exec_min = xip_region or (APP, XIP_END, 0)
+    if exec_min:
+        flags.append(f"-DNETBOOT_XIP_EXEC_MIN={exec_min:#x}u")
+    result = compile_image("loader-" + config_dir.name, ROOT / "firmware/netboot.c", start, "netboot.ld",
+                           (config_dir, dk, dock / "firmware/hal", dock / "firmware/src/ble",
+                            kura / "include", kura / "ports/fm1"), extra,
+                           flags, end=end)
+    path = config_dir / "fm1-netboot.xip"
+    write_flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
+    with os.fdopen(os.open(path, write_flags, 0o600), "wb") as f:
+        f.write(bytes(start - 0x02000000) + result)
+    print(f"{path}: {len(result)} loader bytes")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    ops = parser.add_subparsers(dest="command", required=True)
+    target = ops.add_parser("target", help="link FM-1 firmware for RAM")
+    target.add_argument("--source", type=Path, default=ROOT / "examples/netboot_tone.c",
+                        help="C application using the FM-1 platform")
+    target.add_argument("--output", type=Path, default=OUT / "tone.krb")
+    target.add_argument("--max-size", action="store_true", help="pad the test firmware to the entire load window")
+    community = ops.add_parser("community", help="link a supported Dock community synth for SRAM")
+    community.add_argument("name", choices=("scintilla", "cs1"))
+    community.add_argument("--dock", required=True, type=Path)
+    community.add_argument("--output", required=True, type=Path)
+    catalog = ops.add_parser("catalog", help="authenticate a directory of RAM firmware")
+    catalog.add_argument("output", type=Path)
+    catalog.add_argument("--image", metavar=("TITLE", "OBJECT", "KRB"), nargs=3, action="append", default=[])
+    icon = ops.add_parser("icon", help="authenticate artwork for one KRB1 firmware (requires Pillow)")
+    icon.add_argument("image", type=Path, help="PNG, JPEG or WebP artwork")
+    icon.add_argument("firmware", type=Path, help="KRB1 firmware this artwork belongs to")
+    icon.add_argument("--output", type=Path, required=True)
+    launcher = ops.add_parser("launcher", help="build an FM-1 launcher")
+    launcher.add_argument("image", type=Path, nargs="?", help="legacy single-image launcher")
+    launcher.add_argument("--catalog", metavar="OBJECT", help="Kura object containing the firmware directory")
+    launcher.add_argument("--dock", type=Path, required=True, help="FM1 Dock checkout with the Kura radio module")
+    launcher.add_argument("--kura", type=Path, required=True)
+    mode = launcher.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config", type=Path, help="hardware Wi-Fi config JSON")
+    mode.add_argument("--usb-test", action="store_true", help="simulator-only USB transport")
+    args = parser.parse_args()
+    try:
+        if args.command == "target":
+            payload = compile_image("target", args.source.resolve(), LOAD, "netboot_target.ld")
+            if args.max_size:
+                payload = payload.ljust(END - LOAD, b"\xff")
+            args.output.write_bytes(pack(payload))
+            print(f"{args.output}: {len(payload)} initialized bytes, window {END - LOAD} bytes")
+        elif args.command == "community":
+            payload = build_community(args.name, args.dock.resolve())
+            args.output.write_bytes(pack(payload))
+            print(f"{args.output}: {len(payload)} initialized RAM bytes")
+        elif args.command == "catalog":
+            key = read_key(os.environ.get("FM1_CATALOG_KEY", ""), "FM1_CATALOG_KEY")
+            entries = [(title, name, inspect_file(Path(path))) for title, name, path in args.image]
+            args.output.write_bytes(pack_catalog(entries, key))
+            print(f"{args.output}: {len(entries)} firmware entries")
+        elif args.command == "icon":
+            key = read_key(os.environ.get("FM1_CATALOG_KEY", ""), "FM1_CATALOG_KEY")
+            manifest = inspect_file(args.firmware)
+            args.output.write_bytes(pack_icon(args.image, manifest, key))
+            print(f"{args.output}: Kura object {icon_key(manifest)}")
+        else:
+            if (args.image is None) == (args.catalog is None):
+                parser.error("provide a RAM image or --catalog OBJECT")
+            build_launcher(args.image, args.catalog, args.config, args.dock.resolve(), args.kura.resolve())
+    except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

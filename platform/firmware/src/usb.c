@@ -149,14 +149,15 @@ static struct {
     uint32_t rx_held, rx_bad;    /* packets held back (NAK) for room, malformed events ignored */
 } usb;
 
-#if FELUCCA_OTA
-/* M-UPGRADE SysEx (ota.c): one received frame at a time (7-bit bytes between
- * F0 and F7; frames arriving while one is pending are dropped, the host
- * retries), and a TX ring of SysEx event packets sent before any MIDI. */
+#if FELUCCA_OTA || defined(APP_SYSEX)
+/* One received SysEx frame at a time. The host retries if a frame is pending. */
 static uint8_t sx_frame[640];
 static uint32_t sx_pos;
 static volatile uint32_t sx_frame_len;
-static volatile uint8_t sx_ready, sx_collect, sx_busy;
+static volatile uint8_t sx_ready, sx_collect;
+#endif
+#if FELUCCA_OTA
+static volatile uint8_t sx_busy;
 #define SXQ 64u
 static uint32_t sx_out_q[SXQ];
 static volatile uint32_t so_w, so_r;
@@ -689,7 +690,7 @@ static void sysex_byte(uint8_t b)
         return;                                        /* realtime may occur anywhere in SysEx */
     if ((b & 0x80u) && b != 0xF0u && b != 0xF7u) {
         usb.sx_on = 0;
-#if FELUCCA_OTA
+#if FELUCCA_OTA || defined(APP_SYSEX)
         sx_collect = 0;
 #endif
         return;                                        /* another status aborts the unfinished frame */
@@ -697,14 +698,14 @@ static void sysex_byte(uint8_t b)
     if (b == 0xF0) {
         usb.sx_on = 1;
         usb.sx_len = 0;
-#if FELUCCA_OTA
+#if FELUCCA_OTA || defined(APP_SYSEX)
         sx_collect = !sx_ready;
         sx_pos = 0;
 #endif
     }
     if (!usb.sx_on)
         return;
-#if FELUCCA_OTA
+#if FELUCCA_OTA || defined(APP_SYSEX)
     if (sx_collect && b != 0xF0 && b != 0xF7) {
         if (sx_pos < sizeof sx_frame)
             sx_frame[sx_pos++] = b;
@@ -724,6 +725,8 @@ static void sysex_byte(uint8_t b)
         else if (usb.sx_len == 6u && usb.sysex[1] == 0x22 && usb.sysex[2] == 0x24 && usb.sysex[3] == 0x35 &&
                  usb.sysex[4] == 0x7F)
             usb.ota_req = 1;
+#endif
+#if FELUCCA_OTA || defined(APP_SYSEX)
         else if (sx_collect && sx_pos) {
             sx_frame_len = sx_pos;
             RING_PUBLISH();
@@ -749,7 +752,7 @@ static void midi_in_event(uint32_t pkt)
     }
     if (st >= 0x80u && st < 0xF8u) {                   /* channel / system common also ends a SysEx */
         usb.sx_on = 0;
-#if FELUCCA_OTA
+#if FELUCCA_OTA || defined(APP_SYSEX)
         sx_collect = 0;
 #endif
     }
@@ -867,6 +870,9 @@ static int ota_wire_send(const uint8_t *p, uint32_t n)   /* F0..F7 -> USB-MIDI S
     sx_busy = 0;
     return 0;
 }
+#endif
+
+#if FELUCCA_OTA || defined(APP_SYSEX)
 static int ota_frame_get(const uint8_t **p, uint32_t *n)
 {
     if (!sx_ready)
@@ -1239,6 +1245,8 @@ static void usb_poll(void)                              /* TIMER5 ISR, 2 kHz */
         usb.sx_on = 0;
 #if FELUCCA_OTA
         so_r = so_w;
+#endif
+#if FELUCCA_OTA || defined(APP_SYSEX)
         sx_collect = 0;
 #endif
         usb.e0_tx = 0;
