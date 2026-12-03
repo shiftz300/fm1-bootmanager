@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise the boot manager with two independent FM-1 binaries."""
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+MARKER = 0x7FD30
+REQUEST_MAGIC = 0x7FD48
+
+
+def run(live, image, directory, keys):
+    wd = directory / str(len(list(directory.iterdir())))
+    (wd / "work").mkdir(parents=True)
+    ram = wd / "ram.bin"
+    result = subprocess.run(
+        [live, "--bin", image, "--shot", "3900", "--lcd-only"], cwd=wd,
+        env=dict(os.environ, FM1_BENCH_KEYS=keys, FM1_DUMPRAM=str(ram)),
+        check=True, text=True, capture_output=True,
+    )
+    if "fault" in result.stderr.lower():
+        raise RuntimeError(result.stderr)
+    data = ram.read_bytes()
+    assert struct.unpack_from("<I", data, REQUEST_MAGIC)[0] == 0, "unconsumed boot request"
+    return struct.unpack_from("<I", data, MARKER)[0], struct.unpack_from("<I", data, REQUEST_MAGIC + 4)[0]
+
+
+def exercise(live, image, directory):
+    select = "1000:3,1080:3^"
+    assert run(live, image, directory, "") == (0, 0)
+    assert run(live, image, directory, select) == (0x464D3101, 0xB0070000)
+    assert run(live, image, directory, f"900:e0:+1,{select}") == (0x464D3102, 0xB0070001)
+    assert run(live, image, directory, f"{select},1160:8,1770:8^") == (0, 0)
+    # Returning through HOME may retain the old example marker in the diagnostic area.
+    assert run(live, image, directory, f"{select},2400:8,2550:8^")[1] == 0
+
+    corrupted = bytearray(image.read_bytes())
+    corrupted[0x20000 + 32] ^= 1
+    bad = directory / "corrupt.bin"
+    bad.write_bytes(corrupted)
+    assert run(live, bad, directory, select) == (0, 0xBAD00001)
+    corrupted[0x1F000 + 16] ^= 1
+    bad.write_bytes(corrupted)
+    assert run(live, bad, directory, select) == (0, 0)
+    print("PASS: menu, two binaries, HOME override and return, corrupted image and catalog")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("live", type=Path, help="fm1-live executable")
+    parser.add_argument("--image", type=Path, default=ROOT / "build/fm1-bootmanager_xip.bin")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        exercise(args.live.resolve(), args.image.resolve(), Path(temp))
