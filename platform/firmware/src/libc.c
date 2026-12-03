@@ -2,7 +2,10 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* The few libc routines the compiler may call implicitly (struct copies,
  * zeroing). Freestanding: no other libc. */
-void *memset(void *d, int c, unsigned n)
+#include <stddef.h>
+#include <stdint.h>
+
+void *memset(void *d, int c, size_t n)
 {
     unsigned char *p = d;
     while (n--)
@@ -10,7 +13,7 @@ void *memset(void *d, int c, unsigned n)
     return d;
 }
 
-void *memcpy(void *d, const void *s, unsigned n)
+void *memcpy(void *d, const void *s, size_t n)
 {
     unsigned char *p = d;
     const unsigned char *q = s;
@@ -19,7 +22,7 @@ void *memcpy(void *d, const void *s, unsigned n)
     return d;
 }
 
-int memcmp(const void *a, const void *b, unsigned n)
+int memcmp(const void *a, const void *b, size_t n)
 {
     const unsigned char *p = a, *q = b;
     for (; n; n--, p++, q++)

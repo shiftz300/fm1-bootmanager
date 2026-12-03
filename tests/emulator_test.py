@@ -6,9 +6,14 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from build import DIRECTORY, ROW
+
+XIP_BASE = 0x02000000
 MARKER = 0x7FD30
 REQUEST_MAGIC = 0x7FD48
 
@@ -39,11 +44,14 @@ def exercise(live, image, directory):
     assert run(live, image, directory, f"{select},2400:8,2550:8^")[1] == 0
 
     corrupted = bytearray(image.read_bytes())
-    corrupted[0x20000 + 32] ^= 1
+    catalog = DIRECTORY - XIP_BASE
+    _, address, size, _, _ = ROW.unpack_from(corrupted, catalog + 16)
+    assert size > 32
+    corrupted[address - XIP_BASE + 32] ^= 1
     bad = directory / "corrupt.bin"
     bad.write_bytes(corrupted)
     assert run(live, bad, directory, select) == (0, 0xBAD00001)
-    corrupted[0x1F000 + 16] ^= 1
+    corrupted[catalog + 16] ^= 1
     bad.write_bytes(corrupted)
     assert run(live, bad, directory, select) == (0, 0)
     print("PASS: menu, two binaries, HOME override and return, corrupted image and catalog")

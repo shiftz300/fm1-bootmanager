@@ -3,6 +3,8 @@
 #include "catalog.h"
 static void boot_requested(uint32_t reset_reason);
 #define APP_BOOT_HOOK boot_requested
+#define FELUCCA_UAC 0
+#define CV_MAX (240u * 16u) /* The cards and recovery use one FONT_S text row. */
 #define APP_NAME "FM1 BOOTMANAGER"
 #include "platform.c"
 

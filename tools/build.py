@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = ROOT / "platform" / "firmware"
 OUTPUT = ROOT / "build"
 APP = 0x02000120
-DIRECTORY = 0x0201F000
-IMAGE_MIN = 0x02020000
+DIRECTORY = 0x02005000
+IMAGE_MIN = 0x02006000
 IMAGE_END = 0x0208D000
 MAX_IMAGES = 64
 ROW = struct.Struct("<24sIIII")
@@ -31,10 +31,10 @@ def tool(executable, *args, capture=False):
                           check=True, stdout=subprocess.PIPE if capture else None).stdout
 
 
-def compile_app(name, source, address, end, define=()):
+def compile_app(name, source, address, end, define=(), optimization="-Os"):
     out = OUTPUT / name
     out.mkdir(parents=True, exist_ok=True)
-    flags = ["-Os", "-ffunction-sections", "-fdata-sections", "-fno-builtin",
+    flags = [optimization, "-ffunction-sections", "-fdata-sections", "-fno-builtin",
              "-Wno-unused-function", "-DFL_RANGE_OK(off,n)=0", *[f"-I{PLATFORM / p}" for p in ("src", "hal", "gen")]]
     objects = []
     for path in [PLATFORM / "crt0.S", *[PLATFORM / "hal" / (stem + ".S")
@@ -134,7 +134,7 @@ def main():
                         help="add a raw bin already linked for the explicitly declared XIP address")
     args = parser.parse_args()
     try:
-        elf = compile_app("manager", "firmware/manager.c", APP, DIRECTORY)
+        elf = compile_app("manager", "firmware/manager.c", APP, DIRECTORY, optimization="-Oz")
         manager = load_image(elf, APP)
         images = []
         if args.demo:

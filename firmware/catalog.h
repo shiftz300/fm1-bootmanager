@@ -3,8 +3,8 @@
 #define FM1_BOOTMANAGER_CATALOG_H
 #include <stdint.h>
 
-#define FB_DIRECTORY 0x0201F000u
-#define FB_IMAGE_MIN 0x02020000u
+#define FB_DIRECTORY 0x02005000u
+#define FB_IMAGE_MIN 0x02006000u
 #define FB_IMAGE_END 0x0208D000u
 #define FB_MAX_IMAGES 64u
 #define FB_MAGIC 0x314C4246u /* FBL1 */

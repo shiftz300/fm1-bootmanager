@@ -79,7 +79,9 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #define HALF_WORDS (HALF_FRAMES * 2u)
 #define FELUCCA_OTA 1
 #define FELUCCA_CDC 0
+#ifndef FELUCCA_UAC
 #define FELUCCA_UAC 1
+#endif
 #define FELUCCA_UART 0
 #include "usb.c"
 
@@ -250,8 +252,10 @@ void fm1_timer5_irq(void)
     if (++sub == 10u)
         sub = 0;
     if (in_audio) {
+#if FELUCCA_UAC
         if (usb_due)
             uac_service();
+#endif
         return;
     }
     if (owed) {
@@ -287,10 +291,12 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
     if (p & FM1_AUDIO_HALF) {
         int32_t *o = &abuf[fm1_audio_free_half() * HALF_WORDS];
         int32_t gain = (master_q12 * app_vol_q12) >> 12, gq = gain_was << 8, dg = gain - gain_was;   /* gq: Q20 */
-        uint32_t i, b;
+        uint32_t i;
         for (i = 0; i < HALF_WORDS; i++)
             o[i] = 0;
+#if FELUCCA_UAC
         uac_render_start();
+#endif
         app_audio(o, HALF_FRAMES);
         for (i = 0; i < HALF_WORDS; i += 2u) {  /* (the gain unchanged: as o * gain >> 12, bit for bit) */
             int32_t g, v;
@@ -302,8 +308,10 @@ void fm1_alnk0_irq(void)                       /* via isr_alnk0 (hal/fm1_isr.S) 
             o[i + 1u] = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
         }
         gain_was = gain;
-        for (b = 0; b < HALF_FRAMES; b += 32u)
+#if FELUCCA_UAC
+        for (uint32_t b = 0; b < HALF_FRAMES; b += 32u)
             uac_tap(o + 2u * b, 32u);           /* the computer records what the speaker plays */
+#endif
         for (i = 0; i < HALF_WORDS; i++)
             o[i] <<= 7;
         fm1_audio_ack_half();
