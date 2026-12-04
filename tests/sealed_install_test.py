@@ -66,11 +66,12 @@ static const uint8_t nb_backup_sha[32]={{0}};
         + (ROOT / "tests/native_installer_emu.rs").read_bytes()
     )
     soc = json.dumps(str(args.emu_source / "crates/fm1-soc"))
+    core = json.dumps(str(args.emu_source / "crates/fm1-core"))
     (driver / "Cargo.toml").write_text(
         '[package]\nname="sealed-test"\nversion="0.1.0"\nedition="2021"\n'
         '[[bin]]\nname="install"\npath="main.rs"\n'
         '[[bin]]\nname="reboot"\npath="reboot.rs"\n'
-        f"[dependencies]\nfm1-soc={{path={soc}}}\n"
+        f"[dependencies]\nfm1-soc={{path={soc}}}\nfm1-core={{path={core}}}\n"
     )
     subprocess.run(["cargo", "build", "--offline", "--release"], cwd=driver, check=True)
     return (

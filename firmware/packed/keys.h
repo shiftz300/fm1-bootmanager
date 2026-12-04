@@ -7,14 +7,16 @@
 static void init_boot_keys(void) {
     const uint32_t rows = (1u << 5) | (1u << 6);
     const uint32_t leds = (1u << 9) | (1u << 10);
-    const uint32_t shift = (1u << 1) | (1u << 3) | (1u << 4);
-    FM1_PR(FM1_PA, FM1_DIE) |= rows | shift | leds;
+    /* PA2 must be driven low for the key matrix and its LEDs to work
+     * before the guest initializes the LCD backlight. */
+    const uint32_t outputs = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+    FM1_PR(FM1_PA, FM1_DIE) |= rows | outputs | leds;
     FM1_PR(FM1_PA, FM1_DIR) |= rows;
-    FM1_PR(FM1_PA, FM1_PD) &= ~(rows | shift);
-    FM1_PR(FM1_PA, FM1_PU) &= ~shift;
+    FM1_PR(FM1_PA, FM1_PD) &= ~(rows | outputs);
+    FM1_PR(FM1_PA, FM1_PU) &= ~outputs;
     FM1_PR(FM1_PA, FM1_PU) |= rows;
-    FM1_PR(FM1_PA, FM1_OUT) &= ~(shift | leds);
-    FM1_PR(FM1_PA, FM1_DIR) &= ~(shift | leds);
+    FM1_PR(FM1_PA, FM1_OUT) &= ~(outputs | leds);
+    FM1_PR(FM1_PA, FM1_DIR) &= ~(outputs | leds);
     FM1_PR(FM1_PA, FM1_HD0) |= leds;
     FM1_PR(FM1_PA, FM1_HD) |= leds;
     fm1__sr_word(0xffffu);

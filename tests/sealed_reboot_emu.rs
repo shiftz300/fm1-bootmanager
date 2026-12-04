@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod fm1_emu_hardware;
+use fm1_core::Bus;
 use fm1_soc::Action;
 use std::fs;
 
@@ -11,6 +12,15 @@ fn main() {
     let hexa = |index: usize| u32::from_str_radix(&args[index], 16).unwrap();
     machine.cpu.pc = hexa(3); // m-bootloader uses app_area_head's CPU entry.
     let original = machine.soc.flash.mem.clone();
+    const PORT_A_OUT: u32 = 0x50000;
+    const PORT_A_DIR: u32 = 0x50008;
+    const MATRIX_ENABLE: u32 = 1 << 2;
+    // The ROM may leave PA2 as an input. The emulator still returns key
+    // samples in that state, so check the physical prerequisite explicitly.
+    let output = machine.soc.read32(PORT_A_OUT);
+    let direction = machine.soc.read32(PORT_A_DIR);
+    machine.soc.write32(PORT_A_OUT, output | MATRIX_ENABLE);
+    machine.soc.write32(PORT_A_DIR, direction | MATRIX_ENABLE);
     let panel = &mut machine.soc.periph;
     for (at, down) in [(1, true), (220, false)] {
         for id in [6, 8] {
@@ -31,6 +41,8 @@ fn main() {
         };
         machine.run(steps).unwrap();
     }
+    assert_eq!(machine.soc.read32(PORT_A_OUT) & MATRIX_ENABLE, 0);
+    assert_eq!(machine.soc.read32(PORT_A_DIR) & MATRIX_ENABLE, 0);
     assert_eq!(machine.cpu.regs[0], hexa(4));
     for (offset, byte) in radio.into_iter().enumerate() {
         assert_eq!(machine.soc.ram.read8(0x20000 + offset as u32), byte);
