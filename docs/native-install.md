@@ -48,13 +48,15 @@ bun run test
 
 The template builder reports the pairing offset. If a toolchain or source change alters the template, update its pinned SHA-256 and pairing offset in `src/sloop-hybrid.js` and rerun the browser tests. The bundled M-Flasher protocol and formats carry their MIT license in `tools/native-install/upstream/LICENSE`.
 
-## Resident mode for native FWSC
+## Resident mode for compatible images
 
-X0X, Jangada, Drumlab and FRASIL have a verified common application layout and a free window in their read-only program area. For these exact releases and the supported FM-1 firmware key, opt into **保留 HOME + EDIT 无线入口** during the initial USB install. Save the verified full backup locally. Write the desired firmware entries to the Kura SD card to populate the signed `fm1-resident` catalog.
+Opt into **保留 HOME + EDIT 无线入口** during the initial USB installation and save the full backup. To add a firmware to Kura, choose a release or import a local FWSC, JLFS .area or KRB1, then write it to the Kura SD card. The installer uses the same signed format for catalog entries and local files. Local imports derive the entry name from the filename.
 
-Power on normally to open the installed firmware. Hold HOME + EDIT during power-on and release the keys to open the wireless installer. The two LEDs flash during the selection window. The native installer checks the signed image and retains the resident gate. It only writes within the common program area `[0x4000,0x93000)`. The boot area, VM, BTIF, user resources and key sector retain the bytes from the device. The resident stage keeps the initial USB backup fingerprint as a provisioning check.
+Both the packer and the FM-1 check the layout. A native XIP image must use the primary application at `0x4000`, declare the common FM-1 storage map, and leave the resident program window empty. For standalone KRB1, the packer creates that layout automatically while preserving its SRAM load address. The layout checks use JLFS directory records, application bounds and the actual bytes of the resident window. See the [m-bootloader application directory and data-region specification](https://github.com/jvitkauskas/m-bootloader/blob/main/docs/SPEC.md#54-application-directory-and-bank-selection).
 
-Use the initial backup and m-bootloader's recovery mode if power fails during installation. Resident mode has been tested with a simulated SPL, NOR and Kura datagram exchange. First installation to a physical FM-1 still needs hardware verification. FM-1 V15, V16, Clipper and SLOOP use separate layouts.
+Power on normally to open the installed firmware. Hold HOME + EDIT during power-on and release the keys to open the wireless installer. The native installer checks the signed image and retains the resident gate. It writes within `[0x4000,0x93000)`. The boot area, VM, BTIF, user resources and key sector stay outside the write range. The initial USB backup fingerprint is retained for provisioning. An FM-1 already provisioned with the earlier resident stage needs the new stage installed once before it can switch to newly imported images.
+
+FM-1 V15, V16, Clipper and the original SLOOP .area currently use their existing native installation paths. The resident check rejects a different storage layout or an occupied gate window before erasing. Use the initial backup and m-bootloader recovery if power fails during installation. Radio association on a physical FM-1 requires a hardware test.
 
 Build the gate using `python3 tools/native_gate.py /path/to/website/public/fm1/native-gate.bin`. If it changes, update its digest in `tools/native-install/installer.js` before rebuilding the browser installer. Verify the resident images and switch cycle with:
 

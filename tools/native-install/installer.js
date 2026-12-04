@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Native application layout for the 1 MiB FM-1 with m-bootloader in MIDI MODE.
 import {appRead, appTable, appFilesStatus, AppStatus, BOOT_AREA, FLASH_SIZE, SECTOR, crc16, crc32,
-  enc, packageFlash, packageImage, parsePackage, sha256Hex} from "./upstream/formats.js";
+  bootTable, enc, packageFlash, packageImage, parsePackage, sha256Hex} from "./upstream/formats.js";
 import {findPorts, FINISH, Link, Unit} from "./upstream/protocol.js";
 
 const KEY_SECTOR = FLASH_SIZE - SECTOR;
@@ -43,16 +43,65 @@ async function ramArea(image) {
   return area;
 }
 
-// Releases with the same immutable JLFS layout and erased dispatcher window.
-const managedDigests = new Set([
-  "bf42d520804739ce298ebbfdb13176731851b85f95c4c451ce646bc31f91d07b", // x0x
-  "c382e334057bd107294940e456e5c1140754917ba152a1958af3aa1696333588", // jangada
-  "5f560f3a24515e9093ee541ad86ef012fb42c7959a623cdc4e0367a689ddc5be", // drumlab
-  "9d616e9bdf5c3589bfb19f4d038f766763fab913688a5a5e9293ec4fb3e477e9", // frasil
-]);
-export function nativeResidentSupported(digest) { return managedDigests.has(digest); }
-
+// A layout contract for the resident window. It applies to any image
+// whose JLFS directory and unused bytes satisfy the contract.
 const gateAt = 0x85000, gateEnd = 0x92000, recordAt = 0x92f00;
+const residentEnd = 0x93000, residentRootSize = 0x8e25b;
+const residentAppAt = 0x120, residentAppSize = 0x8dfbc;
+const residentRegions = [
+  ["VM", 0x93000, 0x56000, 0x12],
+  ["PRCT", 0, 0x93000, 0x92],
+  ["BTIF", 0xe9000, 0x1000, 0x92],
+  ["USR", 0xea000, 0x12000, 0x92],
+];
+
+function residentLayout(target, key) {
+  if (target.length !== residentEnd) throw Error("应用区大小不符合常驻布局。");
+  const [root, file, ...others] = appTable(target, key);
+  if (root?.name !== "app_area_head" || root.attr !== 0x83 ||
+      root.addr !== 0x02000120 || root.len !== residentRootSize ||
+      file?.name !== "app.bin" || file.attr !== 0x82 ||
+      file.addr !== residentAppAt || file.len !== residentAppSize)
+    throw Error("应用入口或 JLFS 文件布局不符合常驻布局。");
+  const regions = others.filter(entry => entry.attr !== 0x82);
+  if (regions.length !== residentRegions.length || !residentRegions.every(
+    ([name, addr, len, attr]) => regions.some(entry =>
+      entry.name === name && entry.addr === addr && entry.len === len && entry.attr === attr)))
+    throw Error("固件的存档或校准区布局不同。");
+  if (others.some(entry => entry.attr === 0x82 && (
+    entry.addr < file.addr + file.len || entry.addr + entry.len > root.len)))
+    throw Error("应用文件与程序区重叠或越界。");
+  const plain = appRead(target, BOOT_AREA, 0, root.len, key);
+  if (crc16(plain.subarray(32)) !== root.dataCrc)
+    throw Error("JLFS 应用区校验失败。");
+  if (!plain.subarray(gateAt - BOOT_AREA, gateEnd - BOOT_AREA).every(byte => byte === 255) ||
+      !target.subarray(recordAt, recordAt + 72).every(byte => byte === 255))
+    throw Error("固件占用了常驻区域。");
+  return {root, file, plain};
+}
+
+function residentRamArea(area) {
+  if (area.length > gateAt - BOOT_AREA) throw Error("RAM 固件包装后超出常驻程序区。");
+  const padded = new Uint8Array(residentEnd - BOOT_AREA).fill(255);
+  padded.set(area);
+  const data = view(padded);
+  data.setUint32(8, residentRootSize, true);
+  data.setUint32(40, residentAppSize, true);
+  data.setUint16(34, crc16(padded.subarray(residentAppAt, residentAppAt + residentAppSize)), true);
+  data.setUint16(32, crc16(padded.subarray(34, 64)), true);
+  for (const [index, [name, addr, len, attr]] of residentRegions.entries()) {
+    const at = 64 + index * 32;
+    padded.fill(0, at, at + 32);
+    data.setUint32(at + 4, addr, true);
+    data.setUint32(at + 8, len, true);
+    padded[at + 12] = attr;
+    padded.set(text.encode(name), at + 16);
+    data.setUint16(at, crc16(padded.subarray(at + 2, at + 32)), true);
+  }
+  data.setUint16(2, crc16(padded.subarray(32, residentRootSize)), true);
+  data.setUint16(0, crc16(padded.subarray(2, 32)), true);
+  return padded.subarray(0, residentRootSize);
+}
 
 async function embedResident(target, key, resident) {
   const {gate, app} = resident;
@@ -61,16 +110,11 @@ async function embedResident(target, key, resident) {
       new TextDecoder().decode(app.slice(-8,-4)) !== "APP1" ||
       view(app).getUint16(app.length-4,true) !== crc16(app.subarray(0,-8)))
     throw Error("常驻启动器校验失败。");
-  const table = appTable(target,key), root = table[0], file = table[1];
-  const plain = appRead(target,BOOT_AREA,0,root.len,key);
-  const offset = gateAt-BOOT_AREA, descriptor = offset + gate.length;
-  const stage = descriptor+12, payload = app.subarray(0,-8);
-  if (root.addr !== 0x02000120 || root.len !== 0x8e25b || file.name !== "app.bin" ||
-      file.addr !== 0x120 || file.len !== 0x8dfbc || crc16(plain.subarray(32)) !== root.dataCrc ||
-      !plain.subarray(offset,gateEnd-BOOT_AREA).every(x=>x === 255) ||
-      stage + payload.length > gateEnd-BOOT_AREA ||
-      !target.subarray(recordAt,recordAt+72).every(x=>x === 255))
-    throw Error("固件应用区没有已验证的常驻空间。");
+  const {root, file, plain} = residentLayout(target, key);
+  const offset = gateAt - BOOT_AREA, descriptor = offset + gate.length;
+  const stage = descriptor + 12, payload = app.subarray(0, -8);
+  if (stage + payload.length > gateEnd - BOOT_AREA)
+    throw Error("常驻启动器超出保留区。");
   const old = plain.slice(0,64), v = view(plain);
   plain.set(gate,offset);
   v.setUint32(descriptor,root.addr,true);
@@ -94,7 +138,7 @@ async function embedResident(target, key, resident) {
   if (appFilesStatus(target,key) !== AppStatus.OK) throw Error("常驻镜像回读校验失败。");
 }
 
-export async function nativePackage(image, format, key, resident) {
+async function nativeTarget(image, format, key, residentLayoutRequired = false) {
   if (!(image instanceof Uint8Array) || !Number.isInteger(key) || key < 0 || key > 65535)
     throw Error("无效的镜像或设备参数。");
   let target;
@@ -102,8 +146,15 @@ export async function nativePackage(image, format, key, resident) {
     const pkg = parsePackage(image);
     if (pkg.model !== "FM-1") throw Error("此固件包的机型不是 FM-1。");
     target = packageFlash(pkg).slice();
+    if (residentLayoutRequired) {
+      const banks = bootTable(target).filter(entry => entry.name.startsWith("app_dir_head"));
+      if (banks.length !== 1 || banks[0].name !== "app_dir_head" || banks[0].addr !== BOOT_AREA ||
+          (banks[0].len !== 0 && banks[0].len !== 0xffffffff))
+        throw Error("仅支持应用区位于 0x4000 的单区 FWSC。");
+    }
   } else if (format === "ram" || format === "area") {
-    const area = format === "ram" ? await ramArea(image) : image;
+    let area = format === "ram" ? await ramArea(image) : image;
+    if (residentLayoutRequired && format === "ram") area = residentRamArea(area);
     if (area.length < 64 || area.length > KEY_SECTOR - BOOT_AREA) throw Error("应用区大小超出范围。");
     target = new Uint8Array(BOOT_AREA + Math.ceil(area.length/SECTOR)*SECTOR).fill(255);
     for (let i=0; i<area.length; i+=32) target.set(enc(area.subarray(i,i+32),key ^ (i >>> 2)), BOOT_AREA+i);
@@ -114,19 +165,30 @@ export async function nativePackage(image, format, key, resident) {
   if (table[0]?.name !== "app_area_head" || table[0].attr !== 0x83 ||
       !table.some(e => e.name === "app.bin" && e.attr === 0x82) || appFilesStatus(target,key) !== AppStatus.OK)
     throw Error("应用文件目录、CRC 或设备密钥不匹配。");
-  if (resident) {
-    if (format !== "fwsc" || !nativeResidentSupported(await sha256Hex(image)))
-      throw Error("这份固件尚无已验证的常驻布局。");
-    await embedResident(target,key,resident);
+  if (residentLayoutRequired) residentLayout(target, key);
+  return target;
+}
+
+export async function nativeResidentSupported(image, format, key = 0x980f) {
+  try {
+    await nativeTarget(image, format, key, true);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+export async function nativePackage(image, format, key, resident) {
+  const target = await nativeTarget(image, format, key, Boolean(resident));
+  if (resident) await embedResident(target, key, resident);
   target.fill(255, 0, BOOT_AREA); // m-bootloader retains the unit's own boot area.
   return {image:packageImage(target,target.length), end:target.length, target};
 }
 
 // The signed directory pins this header. The header pins a list of sector
 // digests so a RAM installer can validate every fetch before programming NOR.
-export async function nativeObject(source, format, key = 0x980f) {
-  const {target} = await nativePackage(source, format, key);
+export async function nativeObject(source, format, key = 0x980f, resident = false) {
+  const target = await nativeTarget(source, format, key, resident);
   const payload = target.subarray(BOOT_AREA);
   const hashes = new Uint8Array(payload.length / SECTOR * 32);
   for (let pos = 0; pos < payload.length; pos += SECTOR) {

@@ -39,25 +39,109 @@ static int ni_backup_matches(void)
     return !memcmp(digest, nb_backup_sha, 32);
 }
 
-/* Native resident group. All four verified releases put their last immutable
- * file below 0x93000 and use the same application and storage partitions. */
+/* Shared layout for the resident offset and the declared persistent regions. */
 #define NI_GATE 0x85000u
 #define NI_GATE_END 0x92000u
 #define NI_GROUP_END 0x93000u
 #define NI_RECORD 0x92f00u
 struct ni_record { char magic[4]; uint8_t mask[64]; uint32_t crc; };
 static struct ni_record ni_record;
-static int ni_supported(const uint8_t sha[32])
+struct ni_jlfs {
+    uint16_t crc, data_crc;
+    uint32_t addr, len;
+    uint8_t attr, reserved;
+    uint16_t index;
+    char name[16];
+};
+_Static_assert(sizeof(struct ni_jlfs) == 32, "JLFS record");
+
+static uint16_t ni_xmodem(uint16_t state)
 {
-    static const uint8_t releases[][32] = {
-        {0xa4, 0xc8, 0x0c, 0x1f, 0x9b, 0xba, 0xaa, 0x75, 0x5b, 0x77, 0x3a, 0xa9, 0xca, 0x10, 0x9f, 0xda, 0x4c, 0xab, 0x24, 0x20, 0x0e, 0x82, 0xe5, 0x72, 0x59, 0xbb, 0xb1, 0xcb, 0xe9, 0x35, 0xc7, 0xee}, /* x0x */
-        {0xee, 0xc7, 0x9f, 0x51, 0x4d, 0x68, 0x58, 0x22, 0xd6, 0x8a, 0x10, 0x5d, 0xde, 0x18, 0x1e, 0x02, 0x75, 0x69, 0x23, 0xe9, 0xf0, 0x0d, 0x71, 0xe1, 0x68, 0x69, 0x32, 0x4c, 0xbc, 0x82, 0x2a, 0xf5}, /* jangada */
-        {0x3c, 0xba, 0x87, 0xae, 0xaf, 0x9c, 0x9c, 0xda, 0xf2, 0xca, 0x48, 0xef, 0x39, 0xe1, 0x42, 0xea, 0xf6, 0xe4, 0xdf, 0xd2, 0xf6, 0x25, 0xfe, 0xfb, 0x3f, 0xd5, 0x87, 0xef, 0x66, 0x2d, 0x24, 0x5e}, /* drumlab */
-        {0x4c, 0xbb, 0xe9, 0xd9, 0xe4, 0x9f, 0xf7, 0xab, 0x40, 0x07, 0x3e, 0x55, 0xcf, 0xa8, 0x7e, 0x64, 0xa5, 0x7a, 0x15, 0x0f, 0xb2, 0x9a, 0x2b, 0x8e, 0xfc, 0xb4, 0x9b, 0xeb, 0x02, 0x34, 0xdb, 0x35}, /* frasil */
+    return (uint16_t)((state << 1) ^ (state & 0x8000u ? 0x1021u : 0));
+}
+
+static void ni_decode(uint8_t *plain, const uint8_t *raw, unsigned relative)
+{
+    uint16_t seed = (uint16_t)(nb_device_key ^ (relative >> 2));
+    for (unsigned i = 0; i < 32; ++i) {
+        plain[i] = raw[i] ^ (uint8_t)seed;
+        seed = ni_xmodem(seed);
+    }
+}
+
+static int ni_name(const struct ni_jlfs *record, const char *name, unsigned len)
+{
+    return !memcmp(record->name, name, len) && !record->name[len];
+}
+
+static int ni_decode_record(struct ni_jlfs *record, unsigned offset)
+{
+    uint8_t *bytes = (uint8_t *)record;
+    ni_decode(bytes, ni_block + offset, offset);
+    uint16_t crc = 0;
+    for (unsigned i = 2; i < sizeof *record; ++i) {
+        crc ^= (uint16_t)(bytes[i] << 8);
+        for (unsigned bit = 0; bit < 8; ++bit) crc = ni_xmodem(crc);
+    }
+    return crc == record->crc;
+}
+
+static int ni_directory_ok(void)
+{
+    struct ni_jlfs entry;
+    if (!ni_decode_record(&entry, 0) || entry.attr != 0x83 ||
+        !ni_name(&entry, "app_area_head", 13) || entry.addr != 0x02000120 ||
+        entry.len != 0x8e25b) return 0;
+    if (!ni_decode_record(&entry, 32) || entry.attr != 0x82 ||
+        !ni_name(&entry, "app.bin", 7) || entry.addr != 0x120 ||
+        entry.len != 0x8dfbc) return 0;
+    static const struct {
+        char name[5];
+        uint8_t len, attr;
+        uint32_t offset, size;
+    } regions[] = {
+        {"VM", 2, 0x12, 0x93000, 0x56000},
+        {"PRCT", 4, 0x92, 0, 0x93000},
+        {"BTIF", 4, 0x92, 0xe9000, 0x1000},
+        {"USR", 3, 0x92, 0xea000, 0x12000},
     };
-    for (unsigned i=0; i<sizeof releases / sizeof releases[0]; ++i)
-        if (!memcmp(sha,releases[i],32)) return 1;
-    return 0;
+    unsigned found = 0;
+    for (unsigned offset = 64; offset < 0x120 && ni_decode_record(&entry, offset); offset += 32) {
+        if (entry.attr == 0x82) {
+            if (entry.addr < 0x8e0dc || entry.addr > 0x8e25b ||
+                entry.len > 0x8e25b - entry.addr) return 0;
+            continue;
+        }
+        unsigned match = 0;
+        for (unsigned i = 0; i < sizeof regions / sizeof regions[0]; ++i) {
+            if (ni_name(&entry, regions[i].name, regions[i].len) &&
+                entry.attr == regions[i].attr && entry.addr == regions[i].offset &&
+                entry.len == regions[i].size) match = 1u << i;
+        }
+        if (!match || (found & match)) return 0;
+        found |= match;
+    }
+    return found == 15;
+}
+
+static int ni_erased(const uint8_t *bytes, unsigned count)
+{
+    while (count--) if (*bytes++ != 0xff) return 0;
+    return 1;
+}
+
+static int ni_resident_input_ok(unsigned physical)
+{
+    if (physical == NI_FIRST) return ni_directory_ok();
+    if (physical == (NI_RECORD & ~(NI_SECTOR - 1u)))
+        return ni_erased(ni_block + NI_RECORD % NI_SECTOR, sizeof ni_record);
+    if (physical < NI_GATE || physical >= NI_GATE_END) return 1;
+    uint8_t bytes[32];
+    for (unsigned i = 0; i < NI_SECTOR; i += sizeof bytes) {
+        ni_decode(bytes, ni_block + i, physical - NI_FIRST + i);
+        if (!ni_erased(bytes, sizeof bytes)) return 0;
+    }
+    return 1;
 }
 
 static void ni_overlay(uint32_t off)
@@ -86,7 +170,6 @@ static const char *ni_install(const char *object, const uint8_t manifest_sha[32]
      * backup. All supported targets retain the same writable regions. */
     if (resident && !memcmp(nb_backup_sha, (const uint8_t[32]){0}, 32))
         return "Back up via USB first";
-    if (resident && !ni_supported(manifest_sha)) return "No resident layout";
     if (resident && (st_read(NI_RECORD, &ni_record, sizeof ni_record) ||
         memcmp(ni_record.magic, "NGR1", 4) ||
         ni_record.crc != crc32((const uint8_t *)&ni_record, sizeof ni_record - 4))) return "Bad resident record";
@@ -114,6 +197,7 @@ static const char *ni_install(const char *object, const uint8_t manifest_sha[32]
             !verify_sha(ni_hashes + i * 32, ni_block, NI_SECTOR)) return "Image check failed";
         if (st_read(NI_FIRST + i * NI_SECTOR, ni_actual, NI_SECTOR)) return "NOR read failed";
         uint32_t off = NI_FIRST + i * NI_SECTOR;
+        if (resident && !ni_resident_input_ok(off)) return "No resident layout";
         if (resident && off >= NI_GATE && off < NI_GATE_END) continue;
         if (resident) ni_overlay(off);
         changed |= memcmp(ni_actual, ni_block, NI_SECTOR) != 0;

@@ -66,7 +66,7 @@ static const char nb_catalog_object[]="fm1-native";
         manifest.write('\n[[bin]]\nname="check-gate"\npath="gate.rs"\n')
     shutil.copy(ROOT / "tests/resident_gate_emu.rs", driver / "gate.rs")
     subprocess.run(["cargo", "build", "--offline", "--release"], cwd=driver, check=True)
-    stock = ["x0x", "jangada", "drumlab", "frasil"]
+    stock = ["x0x", "jangada", "drumlab", "frasil", "local-area", "local-ram"]
     for name in stock:
         for mode in ("normal", "combo", "home", "edit"):
             subprocess.run(
@@ -82,7 +82,7 @@ static const char nb_catalog_object[]="fm1-native";
     pairs = [
         (stock[i], stock[(i + 1) % len(stock)], "install") for i in range(len(stock))
     ]
-    pairs += [("x0x", "clipper", "reject"), ("x0x", "jangada", "interrupt")]
+    pairs += [("x0x", "clipper", "reject"), ("x0x", "invalid-regions", "reject"), ("x0x", "jangada", "interrupt")]
     for index, (source, target, mode) in enumerate(pairs):
         print(f"{source} -> {target}, {mode}", flush=True)
         obj = fixtures / f"{target}.kni"
