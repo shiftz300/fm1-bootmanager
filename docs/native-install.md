@@ -56,11 +56,34 @@ Both the packer and the FM-1 check the layout. A native XIP image must use the p
 
 Power on normally to open the installed firmware. Hold HOME + EDIT during power-on and release the keys to open the wireless installer. The native installer checks the signed image and retains the resident gate. It writes within `[0x4000,0x93000)`. The boot area, VM, BTIF, user resources and key sector stay outside the write range. The initial USB backup fingerprint is retained for provisioning. An FM-1 already provisioned with the earlier resident stage needs the new stage installed once before it can switch to newly imported images.
 
-FM-1 V15, V16, Clipper and the original SLOOP .area currently use their existing native installation paths. The resident check rejects a different storage layout or an occupied gate window before erasing. Use the initial backup and m-bootloader recovery if power fails during installation. Radio association on a physical FM-1 requires a hardware test.
+FM-1 V15, V16, Clipper and the original SLOOP .area require their separate layouts. These images can use their compact wireless-entry builds as described below. The resident check rejects a different storage layout or an occupied gate window before erasing. Use the initial backup and m-bootloader recovery if power fails during installation. Radio association on a physical FM-1 requires a hardware test.
 
 Build the gate using `python3 tools/native_gate.py /path/to/website/public/fm1/native-gate.bin`. If it changes, update its digest in `tools/native-install/installer.js` before rebuilding the browser installer. Verify the resident images and switch cycle with:
 
 ```sh
 python3 tests/resident_install_test.py --website ../fm1-bootmanager-website \
   --kura ../kura --dock "$FM1_DOCK" --emu-source "$FM1_EMU_SOURCE"
+```
+
+## Compact companion for native XIP
+
+The XIP packer checks the existing JLFS directory and the declared program boundary. It places the entry and compressed Wi-Fi stage in the erased suffix of `app.bin` and, if needed, the raw-erased tail after the last application file. The firmware still uses the original native entry on a normal cold boot. HOME + EDIT selects the Wi-Fi stage. If the stream's integrity check fails, the gate returns to the original entry.
+
+```sh
+python3 tools/compact_xip.py clipper.fwsc --inspect
+python3 tools/compact_xip.py clipper.fwsc clipper-paired.area \
+  --dock "$FM1_DOCK" --kura ../kura --config ./device.json \
+  --installer ../fm1-bootmanager-website/public/fm1/native-installer.app1
+```
+
+Use the same development tools and device JSON as [packed SLOOP](packed-sloop.md). The paired .area contains credentials and is for local installation onto the associated FM-1. Publish the original, neutral APP1 to Kura under the printed object name. The native installer's backup verification remains active. Cross-layout wireless replacement that retains the entry after reboot is pending.
+
+The Clipper reference image has 19,432 erased bytes in its program suffix and 2,752 bytes in the erased tail. A packed entry occupies about 21.9 KB across those two extents. The inspected original V15 and V16 images have only 544 and 0 erased bytes in the corresponding eligible extents. The same packer discovers and compresses their terminal SDK startup-copy blocks (41,052 and 86,088 bytes). It verifies the startup instructions and boot descriptor references, then redirects the copy instruction to the restored SRAM buffer. V16's DX7 resource stays byte-identical. The packed SLOOP path recompresses its RAM segment separately and keeps the factory sample bank in place.
+
+Reproduce cold boot, key input, corrupted-stream fallback and byte-for-byte range checks against the original FWSC files with:
+
+```sh
+python3 tests/packed_xip_test.py clipper.fwsc fm1-v15.fwsc fm1-v16.fwsc --emu-source "$FM1_EMU_SOURCE" \
+  --dock "$FM1_DOCK" --kura ../kura \
+  --installer ../fm1-bootmanager-website/public/fm1/native-installer.app1
 ```
