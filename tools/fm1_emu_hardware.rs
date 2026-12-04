@@ -1,29 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use fm1_soc::machine::{Machine, Options};
-use fm1_soc::{Ram, CPU_HZ, FLASH_SIZE};
+use fm1_soc::{Board, Ram, CPU_HZ, FLASH_SIZE};
 
 const MAIN_SRAM_BYTES: usize = 512 * 1024;
 
-pub fn boot_manager(flash: &[u8], entry: u32) -> Machine {
-    assert_eq!(flash.len(), FLASH_SIZE, "FM-1 requires a 1 MiB SPI NOR image");
-    let mut machine = Machine::from_image(
-        Vec::new(),
-        entry,
-        &Options {
-            mhz: CPU_HZ / 1_000_000,
-            ram_size: MAIN_SRAM_BYTES,
-            strict: true,
-            lcd_timed: true,
-            skip_idle: false,
-            ..Options::default()
-        },
-    );
+fn options() -> Options {
+    Options {
+        mhz: CPU_HZ / 1_000_000,
+        ram_size: MAIN_SRAM_BYTES,
+        strict: true,
+        lcd_timed: true,
+        skip_idle: false,
+        ..Options::default()
+    }
+}
+
+fn limit_auxiliary_banks(machine: &mut Machine) {
     // Hardware probes did not find either of these upstream emulator banks
     // available as ordinary SRAM on the FM-1.
     machine.soc.ovl = Ram::new(0);
     machine.soc.sram2 = Ram::new(0);
+}
+
+pub fn boot_manager(flash: &[u8], entry: u32) -> Machine {
+    assert_eq!(flash.len(), FLASH_SIZE, "FM-1 requires a 1 MiB SPI NOR image");
+    let mut machine = Machine::from_image(Vec::new(), entry, &options());
+    limit_auxiliary_banks(&mut machine);
     machine.soc.restore_flash(flash);
     machine
+}
+
+pub fn boot_package(package: &[u8]) -> Result<Machine, String> {
+    let mut options = options();
+    options.sfc = true;
+    let mut machine = Machine::from_package(package, None, &options)?;
+    if machine.soc.board != Board::Fm1 || machine.soc.flash.mem.len() != FLASH_SIZE {
+        return Err("Update package is not for the FM-1 with 1 MiB NOR".into());
+    }
+    limit_auxiliary_banks(&mut machine);
+    Ok(machine)
 }
 
 #[cfg(test)]

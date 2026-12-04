@@ -102,8 +102,9 @@ def catalog_objects(directory, payload, firmwares, artwork, catalog_object):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emu-source", required=True, type=Path)
-    parser.add_argument("--kura", required=True, type=Path)
-    parser.add_argument("--dock", required=True, type=Path)
+    parser.add_argument("--kura", type=Path)
+    parser.add_argument("--dock", type=Path)
+    parser.add_argument("--build-only", action="store_true", help="build the AppKit simulator without a launcher")
     parser.add_argument("--firmware", action="append", nargs=2, metavar=("TITLE", "KRB"), default=[])
     parser.add_argument("--artwork", action="append", nargs=2, metavar=("TITLE", "IMAGE"), default=[])
     parser.add_argument("--catalog", default="fm1-catalog", help="Kura catalog object name")
@@ -114,7 +115,13 @@ def main():
         parser.error("the native front end uses macOS AppKit")
     if args.node_config and (args.firmware or args.artwork or args.check):
         parser.error("--node-config reads an existing catalog on that node")
-    kura, dock, emu = (p.resolve() for p in (args.kura, args.dock, args.emu_source))
+    emu = args.emu_source.resolve()
+    if args.build_only:
+        print(build_frontend(emu))
+        return
+    if not (args.kura and args.dock):
+        parser.error("netboot needs --kura and --dock checkouts")
+    kura, dock = args.kura.resolve(), args.dock.resolve()
     executable = build_frontend(emu)
     launcher = build_launcher(None, args.catalog, args.node_config, dock, kura, local_emu=True)
     mailbox = mailbox_address()

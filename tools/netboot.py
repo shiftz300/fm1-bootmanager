@@ -275,6 +275,8 @@ def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_r
     flags = []
     if local_emu:
         flags.append("-DNETBOOT_LOCAL_EMU")
+        if catalog == "fm1-sim":
+            flags.append("-DNETBOOT_SIM_LIBRARY")
     elif test:
         flags.append("-DNETBOOT_USB_TEST")
     if catalog:

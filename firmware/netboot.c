@@ -401,7 +401,7 @@ static struct nb_icon *const icon = (void *)(uintptr_t)NB_LOAD_MIN;
 static unsigned icon_state;
 static uint32_t icon_started;
 static uint8_t icon_manifest[32];
-static char icon_object[sizeof "icon-" + NB_ICON_KEY_BYTES * 2u];
+static char icon_object[sizeof ((struct nb_catalog_row *)0)->object + 1u];
 
 static int icon_pending(void)
 {
@@ -418,15 +418,23 @@ static void icon_cancel(void)
 
 static void icon_select(const struct nb_catalog_row *row)
 {
-    if (icon_state != ICON_NONE && !memcmp(icon_manifest, row->manifest_sha, sizeof icon_manifest)) return;
+    char object[sizeof icon_object] = {0};
+    if (!memcmp(row->object, "fm1i-", 5)) {
+        memcpy(object, row->object, sizeof row->object);
+        object[3] = 'c';
+    } else {
+        memcpy(object, "icon-", 5);
+        const char hex[] = "0123456789abcdef";
+        for (unsigned i = 0; i < NB_ICON_KEY_BYTES; ++i) {
+            object[5 + i * 2] = hex[row->manifest_sha[i] >> 4];
+            object[6 + i * 2] = hex[row->manifest_sha[i] & 15];
+        }
+    }
+    if (icon_state != ICON_NONE && !memcmp(icon_object, object, sizeof icon_object) &&
+        !memcmp(icon_manifest, row->manifest_sha, sizeof icon_manifest)) return;
     icon_cancel();
     memcpy(icon_manifest, row->manifest_sha, sizeof icon_manifest);
-    memcpy(icon_object, "icon-", 5);
-    const char hex[] = "0123456789abcdef";
-    for (unsigned i = 0; i < NB_ICON_KEY_BYTES; ++i) {
-        icon_object[5 + i * 2] = hex[icon_manifest[i] >> 4];
-        icon_object[6 + i * 2] = hex[icon_manifest[i] & 15];
-    }
+    memcpy(icon_object, object, sizeof icon_object);
     icon_started = fm1_ms;
     icon_state = transport_ready() && kura_object_stat(&client, icon_object) == KURA_OBJECT_PENDING
                ? ICON_STAT : ICON_MISSING;
@@ -570,7 +578,12 @@ static void app_main(void)
 {
     unsigned count = 0, selected = 0, action = CHOOSE_FIRMWARE;
     const char *status = 0;
-    int refresh = 1, icons = 0;
+    int refresh = 1;
+#ifdef NETBOOT_SIM_LIBRARY
+    int icons = 1;
+#else
+    int icons = 0;
+#endif
     uint32_t previous = fm1_in.buttons;
     for (;;) {
         if (refresh) {
@@ -590,7 +603,13 @@ static void app_main(void)
         uint32_t now = fm1_in.buttons;
         uint32_t pressed = now & ~previous;
         previous = now;
-        int step = menu_step();
+        int section_step = fm1_enc_take(ENC_PRESETS);
+        int step = fm1_enc_take(ENC_SELECT);
+        if (section_step) {
+            action = (action + (section_step > 0 ? 1u : 2u)) % 3u;
+            draw_menu(count, selected, status, icons, action);
+            continue;
+        }
         if (pressed & (1u << BTN_HOME)) {
             action = action == CHOOSE_FIRMWARE ? CHOOSE_SETTING : CHOOSE_FIRMWARE;
             draw_menu(count, selected, status, icons, action);
@@ -647,6 +666,18 @@ static void app_main(void)
             const struct nb_catalog_row *row = &catalog_rows[selected % NB_CATALOG_PAGE_ROWS];
             char object[sizeof row->object + 1u] = {0};
             memcpy(object, row->object, sizeof object - 1u);
+#ifdef NETBOOT_SIM_LIBRARY
+            /* The simulator catalog marks original NOR packages explicitly.
+             * Hand the signed release digest to the host using the idle TX mailbox. */
+            size_t title_length = 0;
+            while (title_length < sizeof row->title && row->title[title_length]) ++title_length;
+            if (title_length >= 6 && !memcmp(row->title + title_length - 6, " [NOR]", 6)) {
+                memcpy(nb_local_emu.tx, row->manifest_sha, 32);
+                __asm__ volatile("" ::: "memory");
+                nb_local_emu.tx_bytes = 0x46575343u; /* FWSC */
+                continue;
+            }
+#endif
             uint32_t entry;
             status = ensure_transport() ? load_ram(object, row->manifest_sha, &entry)
                                         : "Network unavailable";

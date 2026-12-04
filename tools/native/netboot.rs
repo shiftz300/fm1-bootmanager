@@ -22,7 +22,7 @@ const PACKET_BYTES: usize = 48 + 32 + 1024 + 16;
 
 pub struct Emulator {
     machine: Machine,
-    socket: UdpSocket,
+    socket: Option<UdpSocket>,
     mailbox: u32,
     loader: Range<u32>,
     in_ram: bool,
@@ -66,7 +66,7 @@ impl Emulator {
         socket.set_nonblocking(true)?;
         Ok(Self {
             machine,
-            socket,
+            socket: Some(socket),
             mailbox: address - RAM_BASE,
             loader,
             in_ram: false,
@@ -77,6 +77,7 @@ impl Emulator {
     }
 
     fn exchange(&mut self) {
+        let Some(socket) = &self.socket else { return };
         let pc = self.machine.cpu.pc;
         if (LOAD..RAM_END).contains(&pc) {
             self.in_ram = true;
@@ -94,13 +95,13 @@ impl Emulator {
             for (i, byte) in packet[..tx].iter_mut().enumerate() {
                 *byte = ram.read8(self.mailbox + 8 + i as u32);
             }
-            if self.socket.send(&packet[..tx]).is_ok() {
+            if socket.send(&packet[..tx]).is_ok() {
                 self.requests += 1;
             }
             ram.write32(self.mailbox, 0);
         }
         if ram.read32(self.mailbox + 4) == 0 {
-            if let Ok(n) = self.socket.recv(&mut packet) {
+            if let Ok(n) = socket.recv(&mut packet) {
                 for (i, &byte) in packet[..n].iter().enumerate() {
                     ram.write8(self.mailbox + 8 + PACKET_BYTES as u32 + i as u32, byte);
                 }
@@ -135,6 +136,50 @@ impl Emulator {
             .position(|(cycle, _)| *cycle > at)
             .unwrap_or(periph.script.len());
         periph.script.insert(position, (at, action));
+    }
+}
+
+// Mailbox payload is a digest from a catalog page verified by the guest.
+#[no_mangle]
+pub unsafe extern "C" fn fm1_take_package(emu: *mut Emulator, digest: *mut u8) -> bool {
+    let emu = &mut *emu;
+    if emu.socket.is_none() || emu.in_ram || digest.is_null() {
+        return false;
+    }
+    let ram = &mut emu.machine.soc.ram;
+    if ram.read32(emu.mailbox) != 0x4657_5343 {
+        return false;
+    }
+    for (i, byte) in std::slice::from_raw_parts_mut(digest, 32).iter_mut().enumerate() {
+        *byte = ram.read8(emu.mailbox + 8 + i as u32);
+    }
+    ram.write32(emu.mailbox, 0);
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fm1_open_package(path: *const c_char) -> *mut Emulator {
+    let Ok(path) = CStr::from_ptr(path).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let result = fs::read(path).and_then(|bytes| {
+        fm1_emu_hardware::boot_package(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    });
+    match result {
+        Ok(machine) => Box::into_raw(Box::new(Emulator {
+            machine,
+            socket: None,
+            mailbox: 0,
+            loader: 0..0,
+            in_ram: false,
+            requests: 0,
+            audio_peak: 0,
+            audio: Vec::with_capacity(8192),
+        })),
+        Err(error) => {
+            eprintln!("open firmware package: {error}");
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -225,6 +270,14 @@ pub unsafe extern "C" fn fm1_key(emu: *mut Emulator, note: u8, down: bool) {
                 down,
             },
         );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fm1_midi(emu: *mut Emulator, status: u8, first: u8, second: u8) {
+    let emu = &mut *emu;
+    for (index, b) in [status, first, second].into_iter().enumerate() {
+        emu.schedule(index as u64 + 1, Action::Midi { b });
     }
 }
 

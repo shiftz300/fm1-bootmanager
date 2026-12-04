@@ -1,3 +1,4 @@
+#import <CommonCrypto/CommonDigest.h>
 // SPDX-License-Identifier: GPL-3.0-only
 #import <Cocoa/Cocoa.h>
 #import <AVFoundation/AVFoundation.h>
@@ -8,6 +9,8 @@
 
 typedef struct Emulator Emulator;
 extern Emulator *fm1_open(const char *, uint32_t, const char *, bool);
+extern Emulator *fm1_open_package(const char *);
+extern bool fm1_take_package(Emulator *, uint8_t *);
 extern void fm1_close(Emulator *);
 extern int fm1_advance(Emulator *, uint32_t, uint8_t *);
 extern void fm1_turn(Emulator *, uint8_t, int32_t);
@@ -15,10 +18,11 @@ extern void fm1_press(Emulator *, uint8_t);
 extern uint32_t fm1_requests(const Emulator *);
 extern uint16_t fm1_audio_peak(const Emulator *);
 extern void fm1_key(Emulator *, uint8_t, bool);
+extern void fm1_midi(Emulator *, uint8_t, uint8_t, uint8_t);
 extern uint32_t fm1_notes_down(const Emulator *);
 extern size_t fm1_audio(Emulator *, int16_t *, size_t);
 
-enum { EncoderSelect = 0, EncoderPresets = 6, ButtonSelect = 3, ButtonEdit = 6, ButtonHome = 8 };
+enum { EncoderSelect = 0, EncoderPresets = 6, ButtonSelect = 3, ButtonEdit = 6, ButtonHome = 8, ButtonPlay = 12 };
 
 static int advanceFor(Emulator *emu, unsigned milliseconds)
 {
@@ -78,6 +82,45 @@ static int checkSynth(Emulator *emu)
     return 0;
 }
 
+static int checkPackage(Emulator *emu, const char *screenshot)
+{
+    uint8_t rgba[240 * 240 * 4];
+    unsigned firstScreen = 0;
+    for (unsigned time = 100; time <= 8000; time += 100) {
+        if (fm1_advance(emu, 100, rgba) < 0) return 1;
+        if (!firstScreen) {
+            unsigned pixels = 0;
+            for (unsigned i = 0; i < sizeof rgba; i += 4)
+                if (rgba[i] || rgba[i + 1] || rgba[i + 2]) ++pixels;
+            if (pixels > 256) firstScreen = time;
+        }
+    }
+    if (!firstScreen) return 2;
+    if (screenshot) {
+        unsigned char *planes[] = { rgba };
+        NSBitmapImageRep *frame = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:planes
+            pixelsWide:240 pixelsHigh:240 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:960 bitsPerPixel:32];
+        NSData *png = [frame representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (![png writeToFile:[NSString stringWithUTF8String:screenshot] atomically:YES]) return 4;
+    }
+    fm1_press(emu, ButtonHome);
+    if (fm1_advance(emu, 400, NULL) < 0) return 3;
+    fm1_midi(emu, 0x99, 36, 120);
+    if (fm1_advance(emu, 200, NULL) < 0) return 3;
+    fm1_midi(emu, 0x89, 36, 0);
+    for (unsigned note = 0; note < 24; note += 4) fm1_key(emu, note, true);
+    if (fm1_advance(emu, 1000, NULL) < 0) return 3;
+    for (unsigned note = 0; note < 24; note += 4) fm1_key(emu, note, false);
+    if (!fm1_audio_peak(emu)) {
+        fm1_press(emu, ButtonPlay);
+        if (fm1_advance(emu, 2000, NULL) < 0) return 3;
+    }
+    printf("FWSC XIP boot: first screen by %u ms (simulated), audio peak %u\n",
+           firstScreen, fm1_audio_peak(emu));
+    return 0;
+}
+
 @interface LCDView : NSView
 @property NSBitmapImageRep *bitmap;
 @property NSImage *image;
@@ -120,8 +163,8 @@ static int checkSynth(Emulator *emu)
     switch (event.keyCode) {
     case 123: fm1_turn(self.emulator, EncoderSelect, -1); break;
     case 124: fm1_turn(self.emulator, EncoderSelect, 1); break;
-    case 125: fm1_turn(self.emulator, EncoderPresets, -1); break;
-    case 126: fm1_turn(self.emulator, EncoderPresets, 1); break;
+    case 125: fm1_turn(self.emulator, EncoderPresets, 1); break;
+    case 126: fm1_turn(self.emulator, EncoderPresets, -1); break;
     case 36: fm1_press(self.emulator, ButtonSelect); break;
     case 53: fm1_press(self.emulator, ButtonHome); break;
     case 48: fm1_press(self.emulator, ButtonEdit); break;
@@ -238,6 +281,7 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
 @end
 
 @interface PanelWindow : NSWindow
+@property LCDView *lcd;
 @property PianoView *piano;
 @end
 
@@ -246,6 +290,13 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
 {
     if ((event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
         !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) {
+        switch (event.keyCode) {
+        case 36: case 48: case 53: case 123: case 124: case 125: case 126:
+            if (self.lcd) {
+                if (event.type == NSEventTypeKeyDown) [self.lcd keyDown:event];
+                return;
+            }
+        }
         NSString *key = event.charactersIgnoringModifiers.lowercaseString;
         if (key.length == 1 && [key characterAtIndex:0] < 128) {
             const char *note = strchr(keyboardNotes, (char)[key characterAtIndex:0]);
@@ -276,18 +327,22 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
 @property unsigned pendingAudio;
 @property LCDView *lcd;
 @property NSTextField *status;
+@property BOOL package;
 @end
 
 @implementation App
+
 - (NSButton *)button:(NSString *)title action:(SEL)action
 {
     NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
+    button.refusesFirstResponder = YES;
     button.bezelStyle = NSBezelStyleRounded;
     return button;
 }
 
 - (void)previous:(id)sender { fm1_turn(self.emulator, EncoderSelect, -1); }
 - (void)next:(id)sender { fm1_turn(self.emulator, EncoderSelect, 1); }
+- (void)section:(id)sender { fm1_turn(self.emulator, EncoderPresets, 1); }
 - (void)select:(id)sender { fm1_press(self.emulator, ButtonSelect); }
 - (void)home:(id)sender { fm1_press(self.emulator, ButtonHome); }
 - (void)viewMode:(id)sender { fm1_press(self.emulator, ButtonEdit); }
@@ -326,6 +381,28 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
 - (void)tick:(NSTimer *)timer
 {
     int state = fm1_advance(self.emulator, 16, self.lcd.bitmap.bitmapData);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    if (fm1_take_package(self.emulator, digest)) {
+        NSMutableString *name = [NSMutableString string];
+        for (unsigned i = 0; i < sizeof digest; ++i) [name appendFormat:@"%02x", digest[i]];
+        NSString *cache = NSProcessInfo.processInfo.environment[@"FM1_PREVIEW_PACKAGES"];
+        NSString *path = [cache stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"fwsc"]];
+        NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
+        uint8_t actual[CC_SHA256_DIGEST_LENGTH];
+        if (!data || data.length > 16u * 1024u * 1024u ||
+            !CC_SHA256(data.bytes, (CC_LONG)data.length, actual) || memcmp(digest, actual, sizeof actual)) {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"原版固件尚未缓存或校验失败";
+            alert.informativeText = @"请从这块 Kura 重新准备模拟器固件库。";
+            [alert beginSheetModalForWindow:self.window completionHandler:nil];
+        } else {
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = NSBundle.mainBundle.executableURL;
+            task.arguments = @[@"--fwsc", path];
+            NSError *error = nil;
+            if (![task launchAndReturnError:&error]) [self.window presentError:error];
+        }
+    }
     self.lcd.needsDisplay = YES;
     if (state < 0) {
         self.status.stringValue = @"模拟器已停止。";
@@ -333,9 +410,13 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
         return;
     }
     [self playAudio];
-    NSString *location = state == 1 ? @"SRAM 固件" : @"启动器";
-    self.status.stringValue = [NSString stringWithFormat:@"Kura  %@    ·    %@    ·    %u 次请求",
-                              self.endpoint, location, fm1_requests(self.emulator)];
+    if (self.package) {
+        self.status.stringValue = @"FWSC · 模拟 NOR XIP";
+    } else {
+        NSString *location = state == 1 ? @"SRAM 固件" : @"启动器";
+        self.status.stringValue = [NSString stringWithFormat:@"Kura  %@    ·    %@    ·    %u 次请求",
+                                  self.endpoint, location, fm1_requests(self.emulator)];
+    }
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
@@ -343,19 +424,21 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
     self.window = [[PanelWindow alloc] initWithContentRect:NSMakeRect(0, 0, 500, 667)
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                   backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"FM-1 Netboot";
+    self.window.title = !self.package && NSProcessInfo.processInfo.environment[@"FM1_PREVIEW_PACKAGES"]
+        ? [@"FM-1 固件库 · " stringByAppendingString:self.endpoint] : @"FM-1 Netboot";
     [self.window center];
 
     self.lcd = [[LCDView alloc] init];
     self.lcd.emulator = self.emulator;
-    self.status = [NSTextField labelWithString:@"连接本地 Kura"];
+    self.window.lcd = self.lcd;
+    self.status = [NSTextField labelWithString:@"连接 Kura"];
     self.status.textColor = NSColor.secondaryLabelColor;
-    NSTextField *hint = [NSTextField labelWithString:@"← → 或滚动选择 · Tab 切换视图 · Return 启动 · Esc 返回"];
+    NSTextField *hint = [NSTextField labelWithString:@"← → 选固件 · ↑ ↓ 换栏目 · Tab 切换视图 · Return 确认"];
     hint.textColor = NSColor.secondaryLabelColor;
 
     NSStackView *buttons = [NSStackView stackViewWithViews:@[
         [self button:@"←" action:@selector(previous:)], [self button:@"→" action:@selector(next:)],
-        [self button:@"EDIT 视图" action:@selector(viewMode:)],
+        [self button:@"↓ 栏目" action:@selector(section:)], [self button:@"EDIT 视图" action:@selector(viewMode:)],
         [self button:@"SEL" action:@selector(select:)], [self button:@"HOME" action:@selector(home:)]]];
     buttons.spacing = 12;
 
@@ -392,12 +475,17 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if (argc != 4 && argc != 5) return 64;
+        bool checkFwsc = (argc == 3 || argc == 4) && !strcmp(argv[1], "--check-fwsc");
+        bool package = checkFwsc || (argc == 3 && !strcmp(argv[1], "--fwsc"));
+        if (!package && argc != 4 && argc != 5) return 64;
         bool sloop3 = argc == 5 && !strcmp(argv[4], "--sloop3");
-        Emulator *emu = fm1_open(argv[1], (uint32_t)strtoul(argv[2], NULL, 16), argv[3], sloop3);
+        Emulator *emu = package ? fm1_open_package(argv[2]) :
+            fm1_open(argv[1], (uint32_t)strtoul(argv[2], NULL, 16), argv[3], sloop3);
         if (!emu) return 65;
         int result = 0;
-        if (argc == 5 && !strcmp(argv[4], "--check")) {
+        if (checkFwsc) {
+            result = checkPackage(emu, argc == 4 ? argv[3] : NULL);
+        } else if (argc == 5 && !strcmp(argv[4], "--check")) {
             result = check(emu);
         } else if (argc == 5 && !strcmp(argv[4], "--check-synth")) {
             result = checkSynth(emu);
@@ -406,7 +494,8 @@ int main(int argc, char **argv)
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             App *app = [[App alloc] init];
             app.emulator = emu;
-            app.endpoint = [NSString stringWithUTF8String:argv[3]];
+            app.package = package;
+            if (!package) app.endpoint = [NSString stringWithUTF8String:argv[3]];
             NSApp.delegate = app;
             [NSApp run];
         }

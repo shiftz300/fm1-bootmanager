@@ -76,9 +76,13 @@ def entry_stub(address, target, r0=None):
         return binary.read_bytes()
 
 
-def prepare(original, output, config, dock, kura, catalog, local_emu=False):
+def check_area(original):
     if hashlib.sha256(original).hexdigest() != AREA_SHA256:
         raise ValueError("Expected the original SLOOP 3.4.4 .area release")
+
+
+def pack_ram_image(original):
+    check_area(original)
     ram = unpack_ram(original[PACKED_START:PACKED_END])
     entry = entry_stub(RAM_ENTRY, SLOOP_RAM, 60)
     if len(entry) > SLOOP_RAM - RAM_ENTRY or not entry.startswith(ENTRY_PREFIX):
@@ -86,21 +90,27 @@ def prepare(original, output, config, dock, kura, catalog, local_emu=False):
     body = entry.ljust(SLOOP_RAM - RAM_ENTRY, b"\0") + ram
     image = netboot.HEADER.pack(b"KRB1", netboot.BOARD, RAM_ENTRY, RAM_ENTRY, len(body),
                                 netboot.ABI, hashlib.sha256(body).digest(), 0, 0) + body
-    manifest = netboot.inspect(image)
-    key = netboot.read_key(json.loads(config.read_text())["catalog_key"], "Catalog key")
-    catalog_bytes = netboot.pack_catalog([(TITLE, IMAGE_OBJECT, manifest)], key)
+    netboot.inspect(image)
+    return image
 
+
+def build_hybrid_area(original, config, dock, kura, catalog, local_emu=False):
+    check_area(original)
+    mailbox = None
     with tempfile.TemporaryDirectory() as tmp:
-        netboot.OUT = Path(tmp)
-        loader = netboot.build_launcher(None, catalog, config, dock, kura, local_emu,
-                                        xip_region=(LOADER_START, LOADER_END, XCODE_AT))
-        overlay = loader.read_bytes()[LOADER_START - XIP_BASE:]
-        if local_emu:
-            elf = netboot.OUT / "loader-local/app.elf"
-            symbols = tool("common/bin/objdump", "-t", elf, capture=True)
-            mailbox = next((row.split()[0] for row in symbols.splitlines() if row.endswith(" nb_local_emu")), None)
-            if mailbox is None:
-                raise ValueError("Emulator loader lacks its Kura mailbox")
+        original_out, netboot.OUT = netboot.OUT, Path(tmp)
+        try:
+            loader = netboot.build_launcher(None, catalog, config, dock, kura, local_emu,
+                                            xip_region=(LOADER_START, LOADER_END, XCODE_AT))
+            overlay = loader.read_bytes()[LOADER_START - XIP_BASE:]
+            if local_emu:
+                elf = netboot.OUT / "loader-local/app.elf"
+                symbols = tool("common/bin/objdump", "-t", elf, capture=True)
+                mailbox = next((row.split()[0] for row in symbols.splitlines() if row.endswith(" nb_local_emu")), None)
+                if mailbox is None:
+                    raise ValueError("Emulator loader lacks its Kura mailbox")
+        finally:
+            netboot.OUT = original_out
     start = LOADER_START - XIP_BASE
     if not PACKED_START <= start < start + len(overlay) <= PACKED_END:
         raise ValueError("Boot manager overlaps retained SLOOP flash data")
@@ -114,6 +124,15 @@ def prepare(original, output, config, dock, kura, catalog, local_emu=False):
     for record in (0, 32):
         struct.pack_into("<H", area, record + 2, crc)
         struct.pack_into("<H", area, record, crc_hqx(area[record + 2:record + 32], 0))
+    return area, mailbox, len(overlay)
+
+
+def prepare(original, output, config, dock, kura, catalog, local_emu=False):
+    image = pack_ram_image(original)
+    manifest = netboot.inspect(image)
+    key = netboot.read_key(json.loads(config.read_text())["catalog_key"], "Catalog key")
+    catalog_bytes = netboot.pack_catalog([(TITLE, IMAGE_OBJECT, manifest)], key)
+    area, mailbox, overlay_size = build_hybrid_area(original, config, dock, kura, catalog, local_emu)
 
     output.mkdir(parents=True, exist_ok=True)
     # The Wi-Fi profile embeds connection credentials, like the normal launcher.
@@ -122,9 +141,9 @@ def prepare(original, output, config, dock, kura, catalog, local_emu=False):
     Path(staged.name).replace(output / "sloop3-hybrid.area")
     (output / IMAGE_OBJECT).write_bytes(image)
     (output / catalog).write_bytes(catalog_bytes)
-    if local_emu:
+    if mailbox:
         (output / "mailbox").write_text(mailbox + "\n")
-    print(f"{output}: {len(image):,} B network image, {len(overlay):,} B boot manager")
+    print(f"{output}: {len(image):,} B network image, {overlay_size:,} B boot manager")
 
 
 def main():

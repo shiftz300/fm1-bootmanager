@@ -88,6 +88,18 @@ The launcher JSON includes `host` (node IPv4 address), `port`, WPA2 `ssid` and `
 
 The earlier single-image launcher is available as `launcher build/netboot/tone.krb --kura ... --dock ... --config ...`. Its JSON specifies `object` and its build pins one image's header digest.
 
+### Open the SD card library in the macOS simulator
+
+The website writes a signed `fm1-sim` catalog and 128×128 covers alongside the release objects. To open the entire library on a paired Kura board, build the native frontend, set `JIELI_TOOLCHAIN`, and run:
+
+```sh
+python3 tools/preview_library.py --node-config node.json --sloop-area sloop3-3.4.4.area \
+  --dock /path/to/fm1-dock --kura /path/to/kura --cache /path/to/local-cache \
+  --native 'build/netboot/native/FM-1 Netboot.app/Contents/MacOS/fm1-netboot'
+```
+
+Use the unmodified SLOOP 3.4.4 area for the resident XIP region. The preview reads the signed catalog and its covers from the board. Left/right selects firmware, up/down changes section, Tab switches view, and Return activates the selection. Selecting a `[NOR]` row opens an original FWSC in a separate simulator window. These packages are downloaded from the board and cached by their verified SHA-256. The physical FM-1 continues to use its RAM and SLOOP boot catalogs.
+
 ### Publish firmware artwork
 
 Each KRB1 image can have one artwork object. With Pillow installed, use the same publisher key as the directory:
