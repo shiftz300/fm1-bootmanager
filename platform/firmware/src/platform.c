@@ -437,6 +437,9 @@ void fm1_cstart(void)
     extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
     extern uint32_t _c1_start[], _c1_end[], _c1_load[];
     uint32_t *s, *d, p3, boot_mode;
+#ifdef APP_CAPTURE_BOOT_INFO
+    APP_CAPTURE_BOOT_INFO();
+#endif
     fm1_time_init();
     fm1_power_init();                           /* the supplies as M-VAVE's firmware starts them, VDC14 1.60 V and
                                                  * SYSVDD 1.38 V with them (fm1_power.h: Melodee's, Optimist's) */

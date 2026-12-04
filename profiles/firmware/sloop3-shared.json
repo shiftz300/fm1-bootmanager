@@ -1,0 +1,11 @@
+{
+  "id": "sloop3-shared",
+  "title": "SLOOP 3.4.4",
+  "version": "3.4.4",
+  "source": "https://github.com/isod89/sloop3-fm1/releases/tag/v3.4.4-beta",
+  "boot": {
+    "method": "shared-nor",
+    "load_address": "0x01c2ffe0"
+  },
+  "persistence": "sloop3-gbp3"
+}

@@ -276,13 +276,15 @@ def write_atomic(path, payload, replace=False):
             pending.unlink(missing_ok=True)
 
 
-def xip_image(base, image, payload, autoboot=False):
+def xip_image(base, image, payload, autoboot=None):
     start, directory = APP - XIP_BASE, DIRECTORY - XIP_BASE
     with base.open("rb") as file:
         prefix = file.read(directory + 4)
     magic = prefix[directory:]
     if not prefix.startswith(b"\0" * start + ENTRY_PREFIX) or magic not in (b"FBL1", b"FBL2"):
         raise ValueError("base must be a fm1-bootmanager emulator image")
+    if autoboot is None:
+        autoboot = magic == b"FBL2"
     return prefix[:start] + assemble(prefix[start:directory], [(image.name, image.address, image.icon, payload)],
                                     image.name if autoboot else None, version2=magic == b"FBL2")
 
@@ -306,7 +308,7 @@ def main():
             operation.add_argument("--base", type=Path, default=ROOT / "build/fm1-bootmanager_xip.bin")
             operation.add_argument("--cache", type=Path)
             operation.add_argument("--reuse", type=Path, help="reuse matching sectors from a previously staged XIP image")
-            operation.add_argument("--autoboot", action="store_true", help="boot the staged firmware at power-on")
+            operation.add_argument("--autoboot", action="store_true", default=None, help="require a base with automatic boot support")
             operation.add_argument("--json", action="store_true", help="emit machine-readable staging timings")
     args = ap.parse_args()
     try:

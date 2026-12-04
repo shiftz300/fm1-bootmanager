@@ -168,7 +168,8 @@ def main():
             images.append((name, address, 0, load_image(Path(path), address)))
         for name, place, path in args.bin:
             images.append((name, int(place, 0), 0, Path(path).read_bytes()))
-        image = assemble(manager, images, args.autoboot)
+        default = args.autoboot if args.autoboot is not None else (images[0][0] if images else None)
+        image = assemble(manager, images, default)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"build: {exc}\n")
     xip = OUTPUT / "fm1-bootmanager_xip.bin"

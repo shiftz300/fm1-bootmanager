@@ -25,6 +25,7 @@ pub struct Emulator {
     socket: Option<UdpSocket>,
     mailbox: u32,
     loader: Range<u32>,
+    shared: bool,
     in_ram: bool,
     requests: u32,
     audio_peak: u16,
@@ -36,7 +37,11 @@ impl Emulator {
         const MAX_IMAGE: usize = (XIP_END - XIP_BASE) as usize;
         const MAILBOX_BYTES: u32 = 8 + 2 * PACKET_BYTES as u32;
         let image = fs::read(path)?;
-        let (valid_image, loader) = if sloop3 {
+        let shared = !sloop3 && image.get(16..29) == Some(b"app_area_head") &&
+            image.get(48..55) == Some(b"app.bin");
+        let (valid_image, loader) = if shared {
+            ((0x121..=0x10000).contains(&image.len()), ENTRY..XIP_BASE + 0x10000)
+        } else if sloop3 {
             (image.len() == SLOOP3_AREA_BYTES, SLOOP3_LOADER)
         } else {
             (((ENTRY - XIP_BASE) as usize + 1..=MAX_IMAGE).contains(&image.len()), ENTRY..XIP_END)
@@ -52,7 +57,8 @@ impl Emulator {
         }
         let mut flash = vec![0xff; FLASH_SIZE];
         flash[XIP_FLASH_OFFSET..XIP_FLASH_OFFSET + image.len()].copy_from_slice(&image);
-        let machine = fm1_emu_hardware::boot_manager(&flash, ENTRY);
+        let machine = if shared { fm1_emu_hardware::boot_shared(&image, ENTRY) }
+                      else { fm1_emu_hardware::boot_manager(&flash, ENTRY) };
         let endpoint: SocketAddrV4 = endpoint
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -69,6 +75,7 @@ impl Emulator {
             socket: Some(socket),
             mailbox: address - RAM_BASE,
             loader,
+            shared,
             in_ram: false,
             requests: 0,
             audio_peak: 0,
@@ -79,9 +86,11 @@ impl Emulator {
     fn exchange(&mut self) {
         let Some(socket) = &self.socket else { return };
         let pc = self.machine.cpu.pc;
-        if (LOAD..RAM_END).contains(&pc) {
+        if self.loader.contains(&pc) {
+            self.in_ram = false;
+        } else if (LOAD..RAM_END).contains(&pc) || (self.shared && (0x0201_0000..0x0207_4000).contains(&pc)) {
             self.in_ram = true;
-        } else if pc == ENTRY || self.loader.contains(&pc) {
+        } else if pc == ENTRY {
             self.in_ram = false;
         }
         if self.in_ram {
@@ -171,6 +180,7 @@ pub unsafe extern "C" fn fm1_open_package(path: *const c_char) -> *mut Emulator 
             socket: None,
             mailbox: 0,
             loader: 0..0,
+            shared: false,
             in_ram: false,
             requests: 0,
             audio_peak: 0,

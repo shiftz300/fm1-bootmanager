@@ -41,7 +41,7 @@ def load_profile(path):
     if not isinstance(profile["title"], str) or not profile["title"].strip():
         raise ValueError("Firmware title is missing")
     boot = profile["boot"]
-    if boot["method"] not in ("ram", "hybrid-xip", "native-fwsc"):
+    if boot["method"] not in ("ram", "hybrid-xip", "shared-nor", "native-fwsc"):
         raise ValueError("Unsupported boot method")
     if profile["persistence"] not in (None, "sloop3-gbp3"):
         raise ValueError("Unsupported persistence format")
@@ -55,7 +55,10 @@ def firmware_asset(profile, image, firmware_key):
             raise ValueError("Expected the pinned FWSC release")
         image_format, identity = "fwsc", bytes.fromhex(digest)
     else:
-        image_format, identity = "krb1", netboot.inspect(image)
+        shared = profile["boot"]["method"] == "shared-nor"
+        image_format, identity = ("krb2" if shared else "krb1"), netboot.inspect(image)
+        if shared != (image[:4] == b"KRB2"):
+            raise ValueError("Firmware container differs from its boot method")
         _, _, load, entry, *_ = netboot.HEADER.unpack_from(image)
         if load != int(profile["boot"]["load_address"], 0) or load != entry:
             raise ValueError("Firmware load address differs from its profile")

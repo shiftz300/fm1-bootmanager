@@ -155,7 +155,7 @@ def exercise(kura, worker, live, temp):
 
     if live is not None:
         assert staged.read_bytes() == xip_image(ROOT / "build/fm1-bootmanager_xip.bin", wave_entry, result)
-        assert run(live, staged, temp, "1000:3,1080:3^") == (0x464D3101, 0xB0070000)
+        assert run(live, staged, temp, "") == (0x464D3101, 0xB0070000)
         print("Downloaded firmware launched in fm1-live")
 
 

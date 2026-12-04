@@ -91,6 +91,11 @@ def generate(args):
         original = read_bounded(source)
     original_hash = firmware_profiles.sha256(original)
     original_format, profile = identify(original_hash)
+    drumlab = profile["id"] in ("drumlab", "drumlab-ram")
+    if args.target == "ram" and not drumlab:
+        if profile["boot"]["method"] == "hybrid-xip":
+            raise ValueError(f"{profile['title']} requires its matching NOR XIP area")
+        raise ValueError(f"{profile['title']} has no standalone RAM port for this release")
     if args.target in ("native", "install") and original_format != "fwsc":
         raise ValueError(f"The {args.target} target requires a complete FWSC package")
 
@@ -103,9 +108,19 @@ def generate(args):
         raise ValueError("Signing artwork needs --node-config or FM1_CATALOG_KEY")
 
     image = original
-    if original_format == "area":
+    if args.target == "shared" and original_format != "area":
+        raise ValueError("No shared NOR port for this release")
+    shared = args.target == "shared" or (args.target == "auto" and original_format == "area" and not args.sloop_launcher)
+    if args.target == "hybrid" and original_format != "area":
+        raise ValueError("No paired XIP port for this release")
+    if shared:
+        if args.sloop_launcher:
+            raise ValueError("Use the independent shared NOR launcher")
+        profile = firmware_profiles.load_profile(PROFILES / "sloop3-shared.json")
+        image = sloop3_boot.pack_shared_image(original)
+    elif original_format == "area":
         image = sloop3_boot.pack_ram_image(original)
-    elif args.target == "auto" and profile["id"] in ("drumlab", "drumlab-ram"):
+    elif args.target in ("auto", "ram") and drumlab:
         profile = firmware_profiles.load_profile(PROFILES / "drumlab-ram.json")
         image = build_drumlab(args.drumlab_source)
     profile["original"] = {"format": original_format, "sha256": original_hash}
@@ -121,15 +136,15 @@ def generate(args):
         image_file = staged / name
         image_file.write_bytes(image)
         (staged / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
-        if asset["format"] == "krb1":
+        if asset["format"] in ("krb1", "krb2"):
             entry = {"title": profile["title"], "object": asset["key"], "image": name,
                      "manifest_sha256": asset["manifest_sha256"]}
             (staged / "catalog-entry.json").write_text(json.dumps(entry, indent=2) + "\n")
         if key is not None:
             firmware_profiles.bundle(profile, image_file, args.artwork, None, staged / "kura", key,
                                      publication=publication)
-            if asset["format"] == "krb1":
-                catalog = "fm1-sloop3" if original_format == "area" else "fm1-import"
+            if asset["format"] in ("krb1", "krb2"):
+                catalog = "fm1-shared" if shared else "fm1-sloop3" if original_format == "area" else "fm1-import"
                 row = (profile["title"], asset["key"], bytes.fromhex(asset["manifest_sha256"]))
                 (staged / catalog).write_bytes(netboot.pack_catalog([row], key))
         if args.sloop_launcher:
@@ -151,7 +166,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path, help="original FWSC, pinned app.bin or SLOOP area")
     parser.add_argument("output", type=Path, help="new output directory")
-    parser.add_argument("--target", choices=("auto", "native", "install"), default="auto")
+    parser.add_argument("--target", choices=("auto", "ram", "shared", "hybrid", "native", "install"), default="auto",
+                        help="ram requires a standalone SRAM port for this release")
     parser.add_argument("--drumlab-source", type=Path, help="use the pinned upstream source tarball offline")
     parser.add_argument("--node-config", type=Path, help="sign exported objects with this config's catalog key")
     parser.add_argument("--artwork", type=Path, help="optional artwork for the signed export")

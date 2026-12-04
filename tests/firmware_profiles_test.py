@@ -78,6 +78,20 @@ class GroupedProfileTest(unittest.TestCase):
 
 
 class OriginalImageImportTest(unittest.TestCase):
+    def test_ram_target_rejects_nor_and_paired_xip_before_creating_output(self):
+        with TemporaryDirectory() as temp:
+            source = Path(temp) / "original"
+            source.write_bytes(b"release lookup fixture")
+            out = Path(temp) / "result"
+            args = SimpleNamespace(image=source, output=out, target="ram")
+            for name, fmt, reason in (("jangada", "fwsc", "no standalone RAM port"),
+                                      ("sloop3-3.4.4", "area", "requires its matching NOR")):
+                profile = profiles.load_profile(import_firmware.PROFILES / (name + ".json"))
+                with self.subTest(name=name), patch.object(import_firmware, "identify", return_value=(fmt, profile)):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        import_firmware.generate(args)
+                    self.assertFalse(out.exists())
+
     def test_identifies_releases_by_content(self):
         self.assertEqual(import_firmware.identify(import_firmware.DRUMLAB_APP_SHA256)[0], "app-bin")
         self.assertEqual(import_firmware.identify(import_firmware.sloop3_boot.AREA_SHA256)[0], "area")

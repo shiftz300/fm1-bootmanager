@@ -46,11 +46,13 @@ static void boot_requested(uint32_t reset_reason)
     if (index >= catalog->count) return;
     fm1_input_init();
     uint32_t started = fm1_ticks();
+    const uint32_t menu_keys = (1u << BTN_HOME) | (1u << BTN_EDIT);
     do {
         fm1_wdt_feed();
         fm1_input_scan();
-        if (fm1_in.buttons & (1u << BTN_HOME | 1u << BTN_OCT_DOWN)) return;
-    } while (fm1_ticks() - started < 500u * 1000u * FM1_TICKS_PER_US);
+        if ((fm1_in.buttons & menu_keys) == menu_keys ||
+            (fm1_in.buttons & (1u << BTN_OCT_DOWN))) return;
+    } while (fm1_ticks() - started < 30u * 1000u * FM1_TICKS_PER_US);
 
     const struct fb_image *image = &catalog->images[index];
     if (fb_crc32((const void *)(uintptr_t)image->address, image->size) != image->crc) {

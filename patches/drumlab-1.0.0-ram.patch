@@ -72,7 +72,17 @@
  #include "fm1_flash.h"
  static uint8_t flash_ok;
  static uint32_t flash_id;                       /* JEDEC id, for the crash screen */
-@@ -452,7 +452,7 @@
+@@ -430,6 +430,9 @@
+     extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end[];
+     extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
+     uint32_t *s, *d, p3, boot_mode;
++    /* crt0 has switched both stacks. Replace the launcher's stack fences
++     * before clearing low SRAM, which now belongs to Drumlab's .bss. */
++    fm1_guard_enable(FM1_GUARD_STACK | FM1_GUARD_WRITE);
+     fm1_time_init();
+     fm1_reset_reason();
+     p3 = fm1_boot.p3_rst;
+@@ -452,7 +455,7 @@
      if (boot_mode == BOOT_RECOVERY || recovery_key())
          recovery_main();                        /* OCT- at power-on: the USB rescue */
      flash_id = FL_FAR(fl_jedec_ram)();

@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/* Runs entirely from SRAM. The USB loader supplies the SHA-256 of the full
+ * verified backup and the device key reported by m-bootloader for this session. */
+struct ni_header {
+    char magic[4];
+    uint32_t board, start, size, key, flags;
+    uint8_t table_sha[32], reserved[8];
+};
+_Static_assert(sizeof(struct ni_header) == 64, "KNI1 header");
+
+/* Scratch between the icon buffer and the installer linked at 0x01c30000. */
+#define NI_FIRST 0x4000u
+#define NI_LIMIT 0xff000u
+#define NI_SECTOR 4096u
+static uint8_t *const ni_hashes = (void *)0x01c14000u;
+static uint8_t *const ni_block = (void *)0x01c16000u;
+static uint8_t *const ni_actual = (void *)0x01c17000u;
+_Static_assert((NI_LIMIT - NI_FIRST) / NI_SECTOR * 32 <= 0x2000, "digest table");
+static unsigned ni_started;
+static uint8_t ni_retry_sha[32];
+
+static int ni_read(const char *object, kura_object_info info, uint32_t off, void *buf, unsigned n)
+{
+    return kura_object_read(&client, object, info, off, buf, n) == KURA_OBJECT_PENDING && wait_object();
+}
+
+static int ni_backup_matches(void)
+{
+    struct bt_sha256 hash;
+    uint8_t digest[32];
+    bt_sha256_init(&hash);
+    for (uint32_t off = 0; off < 0x100000u; off += NI_SECTOR) {
+        if (st_read(off, ni_actual, NI_SECTOR)) return 0;
+        bt_sha256_add(&hash, ni_actual, NI_SECTOR);
+        platform_poll();
+        transport_poll();
+    }
+    bt_sha256_done(&hash, digest);
+    return !memcmp(digest, nb_backup_sha, 32);
+}
+
+static int ni_program(uint32_t off, int erased)
+{
+    uint32_t took;
+    if (!erased && fl_erase4k(off, &took)) return 0;
+    for (unsigned pos = 0; pos < NI_SECTOR; pos += 256) {
+        if (fl_write(off + pos, ni_block + pos, 256)) return 0;
+    }
+    return !st_read(off, ni_actual, NI_SECTOR) && !memcmp(ni_actual, ni_block, NI_SECTOR);
+}
+
+static const char *ni_install(const char *object, const uint8_t manifest_sha[32])
+{
+    extern char _start[];
+    if ((uintptr_t)_start != 0x01c30000u) return "Installer must run in RAM";
+    uint32_t irq = irq_save();
+    uint32_t id = FL_FAR(fl_jedec_ram)();
+    irq_restore(irq);
+    if (!FL_JEDEC_OK(id)) return "Unsupported NOR";
+    if (ni_started && memcmp(manifest_sha, ni_retry_sha, 32)) return "Retry same firmware";
+    if (kura_object_stat(&client, object) != KURA_OBJECT_PENDING || !wait_object()) return "Image unavailable";
+    kura_object_info info = client.info;
+    struct ni_header h;
+    if (!ni_read(object, info, 0, &h, sizeof h) || !verify_sha(manifest_sha, (uint8_t *)&h, sizeof h) ||
+        memcmp(h.magic, "KNI1", 4) || h.board != 1 || h.start != NI_FIRST || h.key != nb_device_key ||
+        !h.size || h.size > NI_LIMIT - NI_FIRST || h.size % NI_SECTOR || h.flags ||
+        memcmp(h.reserved, "\0\0\0\0\0\0\0", 8)) return "Wrong native image";
+    uint32_t count = h.size / NI_SECTOR, body = sizeof h + count * 32;
+    if (info.bytes != body + h.size || !ni_read(object, info, sizeof h, ni_hashes, count * 32) ||
+        !verify_sha(h.table_sha, ni_hashes, count * 32)) return "Invalid sector table";
+    message("Checking installation");
+    int changed = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!ni_read(object, info, body + i * NI_SECTOR, ni_block, NI_SECTOR) ||
+            !verify_sha(ni_hashes + i * 32, ni_block, NI_SECTOR)) return "Image check failed";
+        if (st_read(NI_FIRST + i * NI_SECTOR, ni_actual, NI_SECTOR)) return "NOR read failed";
+        changed |= memcmp(ni_actual, ni_block, NI_SECTOR) != 0;
+    }
+    if (!changed) return 0;
+    if (!ni_started) {
+        message("Checking FM-1 backup");
+        if (!ni_backup_matches()) return "Back up via USB first";
+        memcpy(ni_retry_sha, manifest_sha, 32);
+        ni_started = 1;
+    }
+    message("Installing on FM-1");
+    uint32_t took;
+    if (fl_erase4k(NI_FIRST, &took)) return "NOR erase failed";
+    /* Invalidate the app header first and publish it last. A power failure
+     * leaves the independent m-bootloader recovery path intact. */
+    for (unsigned step = 1; step <= count; ++step) {
+        unsigned i = step == count ? 0 : step;
+        uint32_t off = NI_FIRST + i * NI_SECTOR;
+        if (!ni_read(object, info, body + i * NI_SECTOR, ni_block, NI_SECTOR) ||
+            !verify_sha(ni_hashes + i * 32, ni_block, NI_SECTOR)) return "Retry installation";
+        if (st_read(off, ni_actual, NI_SECTOR)) return "NOR read failed";
+        if (memcmp(ni_actual, ni_block, NI_SECTOR) && !ni_program(off, i == 0)) return "NOR write failed";
+        fm1_wdt_feed();
+    }
+    return 0;
+}

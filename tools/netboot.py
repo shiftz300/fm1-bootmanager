@@ -85,10 +85,55 @@ def pack(payload):
                        hashlib.sha256(payload).digest(), 0, 0) + payload
 
 
+LOCAL_RECORD = constant("NB_LOCAL_RECORD")
+SLOT_LO = constant("NB_SLOT_LO")
+SLOT_HI = constant("NB_SLOT_HI")
+SECTOR = constant("NB_SECTOR")
+SLOT_PARTS = constant("NB_SLOT_PARTS")
+SLOT_RECORD = struct.Struct("<II32s")
+
+
+def pack_shared(ram, regions):
+    """Wrap a RAM entry and sector-aligned physical NOR extents in one signed-catalog object."""
+    if ram[:4] != b"KRB1":
+        raise ValueError("Expected standalone KRB1 entry")
+    inspect(ram)
+    _, board, load, entry, n, abi, ram_sha, _, _ = HEADER.unpack_from(ram)
+    table = bytearray(ram_sha)
+    extents = bytearray()
+    for offset, data in regions:
+        table.extend(SLOT_RECORD.pack(offset, len(data), hashlib.sha256(data).digest()))
+        extents.extend(data)
+    head = HEADER.pack(b"KRB2", board, load, entry, n, abi, hashlib.sha256(table).digest(), len(regions), 0)
+    image = head + table + ram[HEADER.size:] + extents
+    inspect(image)
+    return image
+
+
 def inspect(image):
     if len(image) < HEADER.size:
         raise ValueError("Truncated RAM image")
     tag, board, at, entry, n, abi, digest, r0, r1 = HEADER.unpack_from(image)
+    if tag == b"KRB2":
+        if not 1 <= r0 <= SLOT_PARTS or r1:
+            raise ValueError("Invalid shared NOR header")
+        start = HEADER.size + 32 + r0 * SLOT_RECORD.size
+        table = image[HEADER.size:start]
+        if len(image) < start + n or hashlib.sha256(table).digest() != digest:
+            raise ValueError("Invalid shared NOR manifest")
+        ram = HEADER.pack(b"KRB1", board, at, entry, n, abi, table[:32], 0, 0)
+        inspect(ram + image[start:start + n])
+        cursor, last = start + n, SLOT_LO
+        for offset, size, sha in SLOT_RECORD.iter_unpack(table[32:]):
+            if offset < last or not size or (size | offset) % SECTOR or offset + size > SLOT_HI:
+                raise ValueError("Invalid shared NOR extent")
+            if hashlib.sha256(image[cursor:cursor + size]).digest() != sha:
+                raise ValueError("Shared NOR extent checksum mismatch")
+            cursor += size
+            last = offset + size
+        if cursor != len(image):
+            raise ValueError("Invalid shared NOR object length")
+        return hashlib.sha256(image[:HEADER.size]).digest()
     if (tag != b"KRB1" or board != BOARD or abi != ABI or r0 or r1 or not LOAD <= at < END or
             at % 4 or at != entry or n < 32 or n % 4 or n > END - at or len(image) != HEADER.size + n):
         raise ValueError("Invalid RAM image header")
@@ -241,7 +286,7 @@ def build_radio_source(dock_port, output_dir):
     return source
 
 
-def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_region=None):
+def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_region=None, shared=False):
     test = config is None
     radio = not test and not local_emu
     dk = dock / "modules/kura"
@@ -301,6 +346,11 @@ def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_r
     if catalog:
         flags.append("-DNETBOOT_CATALOG")
     start, end, exec_min = xip_region or (APP, RADIO_XIP_END if radio else XIP_END, 0)
+    if shared:
+        if xip_region or not catalog:
+            raise ValueError("Shared NOR requires a standalone catalog launcher")
+        end = 0x02000000 + LOCAL_RECORD - 0x4000
+        flags.append("-DNETBOOT_SHARED_NOR")
     if exec_min:
         flags.append(f"-DNETBOOT_XIP_EXEC_MIN={exec_min:#x}u")
     result = compile_image("loader-" + config_dir.name, ROOT / "firmware/netboot.c", start, "netboot.ld",
@@ -313,6 +363,19 @@ def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_r
         f.write(bytes(start - 0x02000000) + result)
     print(f"{path}: {len(result)} loader bytes")
     return path
+
+
+def launcher_area(xip):
+    rel = APP - 0x02000000
+    if not xip[rel:].startswith(ENTRY_PREFIX) or len(xip) > LOCAL_RECORD - 0x4000:
+        raise ValueError("Resident launcher exceeds its partition or lacks entry")
+    crc = crc_hqx(xip[rel:], 0)
+    def record(address, size, attr, index, name):
+        body = struct.pack("<HIIBBH16s", crc, address, size, attr, 0, index, name)
+        return struct.pack("<H", crc_hqx(body, 0)) + body
+    records = record(APP, len(xip), 0x83, 0, b"app_area_head")
+    records += record(rel, len(xip) - rel, 0x82, 1, b"app.bin")
+    return records.ljust(rel, b"\xff") + xip[rel:]
 
 
 def main():
@@ -339,6 +402,7 @@ def main():
     launcher.add_argument("--catalog", metavar="OBJECT", help="Kura object containing the firmware directory")
     launcher.add_argument("--dock", type=Path, required=True, help="FM1 Dock checkout with the Kura radio module")
     launcher.add_argument("--kura", type=Path, required=True)
+    launcher.add_argument("--shared-nor", action="store_true", help="build the reusable NOR-slot launcher and JLFS .area")
     mode = launcher.add_mutually_exclusive_group(required=True)
     mode.add_argument("--config", type=Path, help="hardware Wi-Fi config JSON")
     mode.add_argument("--usb-test", action="store_true", help="simulator-only USB transport")
@@ -365,9 +429,16 @@ def main():
             args.output.write_bytes(pack_icon(args.image, manifest, key))
             print(f"{args.output}: Kura object {icon_key(manifest)}")
         else:
+            if args.shared_nor and args.catalog is None and args.image is None:
+                args.catalog = "fm1-shared"
             if (args.image is None) == (args.catalog is None):
                 parser.error("provide a RAM image or --catalog OBJECT")
-            build_launcher(args.image, args.catalog, args.config, args.dock.resolve(), args.kura.resolve())
+            launcher = build_launcher(args.image, args.catalog, args.config, args.dock.resolve(), args.kura.resolve(),
+                                      shared=args.shared_nor)
+            if args.shared_nor:
+                area = launcher.with_suffix(".area")
+                with os.fdopen(os.open(area, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "wb") as dest:
+                    dest.write(launcher_area(launcher.read_bytes()))
     except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{exc}\n")
 

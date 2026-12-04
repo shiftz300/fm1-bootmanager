@@ -35,11 +35,13 @@ def run(live, image, directory, keys):
 
 
 def exercise(live, image, directory):
-    select = "1000:3,1080:3^"
-    assert run(live, image, directory, "") == (0, 0)
+    assert run(live, image, directory, "") == (0x464D3101, 0xB0070000)
+    chord = "0:8,0:6,160:8^,160:6^"
+    select = f"{chord},1000:3,1080:3^"
+    assert run(live, image, directory, chord) == (0, 0)
     assert run(live, image, directory, select) == (0x464D3101, 0xB0070000)
-    assert run(live, image, directory, f"900:e0:+1,{select}") == (0x464D3102, 0xB0070001)
-    assert run(live, image, directory, f"{select},1160:8,1770:8^") == (0, 0)
+    assert run(live, image, directory, f"{chord},900:e0:+1,1000:3,1080:3^") == (0x464D3102, 0xB0070001)
+    assert run(live, image, directory, f"{select},1100:8,1100:6,1770:8^,1770:6^")[1] == 0
     # Returning through HOME may retain the old example marker in the diagnostic area.
     assert run(live, image, directory, f"{select},2400:8,2550:8^")[1] == 0
 
@@ -69,7 +71,7 @@ def exercise(live, image, directory):
     bootable = original[:APP - XIP_BASE] + assemble(manager, entries, "Grid Test")
     autoboot.write_bytes(bootable)
     assert run(live, autoboot, directory, "") == (0x464D3102, 0xB0070001)
-    assert run(live, autoboot, directory, "0:HOME,850:HOME^") == (0, 0)
+    assert run(live, autoboot, directory, chord) == (0, 0)
     assert run(live, autoboot, directory, "1600:HOME,1810:HOME^")[1] == 0
     corrupted = bytearray(bootable)
     corrupted[catalog + 12] ^= 1

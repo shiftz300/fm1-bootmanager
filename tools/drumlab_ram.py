@@ -18,7 +18,9 @@ import sys
 sys.path.insert(0, 'tools')
 import build
 build.OUT.mkdir(exist_ok=True)
-build.VERSION = '1.0.0-ram'
+build.VERSION = '1.0.0-ram.2'
+# The RAM build has no persistent first-run flag. GLO still opens the guide.
+build.CFLAGS.append('-DLAB_NOQS')
 build.APP_XIP = int(sys.argv[1], 0)
 build.build_app()
 """

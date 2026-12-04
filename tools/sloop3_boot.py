@@ -94,6 +94,31 @@ def pack_ram_image(original):
     return image
 
 
+def pack_shared_image(original):
+    """Apply the verified 3.4.4 relink delta to upstream's RAM code and XIP text."""
+    check_area(original)
+    ram = unpack_ram(original[PACKED_START:PACKED_END])
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "code.bin"
+        path.write_bytes(ram + original[XCODE_AT-XIP_BASE:PACKED_START])
+        subprocess.run(["git", "apply", "--binary", netboot.ROOT / "patches/sloop3-344-shared.patch"],
+                       cwd=temp, check=True)
+        code = path.read_bytes()
+    if hashlib.sha256(code).hexdigest() != "819a133b0fc13be0bc8578b7a12c6738ab35fc60100ec011b40252d526cc83b0":
+        raise ValueError("Shared-slot relocation checksum mismatch")
+    # Same RAM entry stub as pack_ram_image: r0=60, jump to 0x01c30000.
+    entry = bytes.fromhex("04818000483cc1ff0000c301d100").ljust(32, b"\0")
+    body = entry + code[:len(ram)]
+    header = netboot.HEADER.pack(b"KRB1", netboot.BOARD, RAM_ENTRY, RAM_ENTRY, len(body),
+                                 netboot.ABI, hashlib.sha256(body).digest(), 0, 0)
+    def pages(data):
+        return data + b"\xff" * (-len(data) % netboot.SECTOR)
+    return netboot.pack_shared(header + body, [
+        (netboot.SLOT_LO, pages(code[len(ram):])),
+        (0x49000, pages(b"\xff" * 0x400 + original[0x45400:])),
+    ])
+
+
 def build_hybrid_area(original, config, dock, kura, catalog, local_emu=False):
     check_area(original)
     mailbox = None

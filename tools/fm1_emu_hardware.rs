@@ -30,6 +30,29 @@ pub fn boot_manager(flash: &[u8], entry: u32) -> Machine {
     machine
 }
 
+/// Model m-bootloader's encrypted XIP and boot object for an independently installed JLFS launcher.
+pub fn boot_shared(area: &[u8], entry: u32) -> Machine {
+    use fm1_soc::{stock_boot, RAM_BASE, XIP_FLASH_OFFSET};
+    const KEY: u16 = 0x2519; // synthetic unit key
+    const PARAMS: u32 = 0x01c7_fe08;
+    // Each fetch in the writable slot must pass through the SFC model.
+    let mut machine = Machine::from_image(vec![0xff; 0x93000 - XIP_FLASH_OFFSET], entry, &options());
+    limit_auxiliary_banks(&mut machine);
+    let mut flash = vec![0xff; FLASH_SIZE];
+    for (i, chunk) in area.chunks(32).enumerate() {
+        let mut state = KEY ^ ((i * 8) as u16);
+        for (j, byte) in chunk.iter().enumerate() {
+            flash[XIP_FLASH_OFFSET + i * 32 + j] = byte ^ state as u8;
+            state = (state << 1) ^ if state & 0x8000 != 0 { 0x1021 } else { 0 };
+        }
+    }
+    machine.cpu.regs[0] = stock_boot(&mut machine.soc, &vec![0xff; FLASH_SIZE], PARAMS, Board::Fm1);
+    machine.soc.ram.write32(PARAMS - RAM_BASE + 12, 0xf80a0000 | KEY as u32);
+    machine.soc.sfc_boot(KEY, 0x93000);
+    machine.soc.restore_flash(&flash);
+    machine
+}
+
 pub fn boot_package(package: &[u8]) -> Result<Machine, String> {
     let mut options = options();
     options.sfc = true;

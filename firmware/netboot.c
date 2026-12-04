@@ -9,6 +9,24 @@
 #ifdef NETBOOT_USB_TEST
 #define APP_SYSEX nb_usb_frame
 #endif
+#ifdef NETBOOT_SHARED_NOR
+#include "netboot_layout.h"
+/* fm1_irq_init replaces the SPL parameter block with interrupt vectors. */
+static uint32_t nb_spl[4] __attribute__((section(".noinit")));
+static void capture_spl(void)
+{
+    const volatile uint32_t *p = *(const volatile uint32_t *volatile *)0x01c07f28u;
+    for (unsigned i = 0; i < 4; ++i)
+        nb_spl[i] = (uintptr_t)p == 0x01c7fe08u ? p[i] : 0;
+}
+#define APP_CAPTURE_BOOT_INFO capture_spl
+#undef FL_RANGE_OK
+#define FL_RANGE_OK(off,n) FL_IN(off, n, NB_LOCAL_RECORD, NB_SLOT_HI)
+#endif
+#ifdef NETBOOT_NATIVE_INSTALLER
+#undef FL_RANGE_OK
+#define FL_RANGE_OK(off,n) FL_IN(off,n,0x4000u,0xff000u)
+#endif
 #include "platform.c"
 #include "netboot_layout.h"
 #include "netboot_config.h"
@@ -238,31 +256,61 @@ static int verify_sha(const uint8_t expected[32], const uint8_t *p, uint32_t n)
     return memcmp(digest, expected, sizeof digest) == 0;
 }
 
-static const char *load_ram(const char *object, const uint8_t manifest_sha[32], uint32_t *entry)
+#ifdef NETBOOT_SHARED_NOR
+#include "shared_nor.h"
+#endif
+
+#ifdef NETBOOT_NATIVE_INSTALLER
+#include "native_install.h"
+#endif
+
+static const char *load_ram(const char *object, const uint8_t manifest_sha[32], uint32_t *entry, const char *title)
 {
     if (kura_object_stat(&client, object) != KURA_OBJECT_PENDING || !wait_object()) return "Kura object unavailable";
-    kura_object_info info = client.info; /* Both reads use the same generation. */
-    if (info.bytes < NB_HEADER_BYTES || info.bytes > NB_HEADER_BYTES + NB_RAM_END - NB_LOAD_MIN)
-        return "Image size rejected";
+    kura_object_info info = client.info;
     struct nb_header header;
-    if (kura_object_read(&client, object, info, 0, &header, sizeof header) != KURA_OBJECT_PENDING ||
+    if (info.bytes < sizeof header || kura_object_read(&client, object, info, 0, &header, sizeof header) != KURA_OBJECT_PENDING ||
         !wait_object()) return "Manifest read failed";
     if (!verify_sha(manifest_sha, (const uint8_t *)&header, sizeof header)) return "Manifest SHA mismatch";
-    if (memcmp(header.magic, "KRB1", 4) || header.board != NB_BOARD_FM1 || header.abi != NB_ABI_FELUCCA ||
-        header.reserved[0] || header.reserved[1] || (header.load & 3u) || header.load < NB_LOAD_MIN ||
-        header.load >= NB_RAM_END || header.entry != header.load || header.bytes < 32u ||
-        (header.bytes & 3u) || header.bytes != info.bytes - NB_HEADER_BYTES ||
+    if (header.board != NB_BOARD_FM1 || header.abi != NB_ABI_FELUCCA || header.reserved[1] ||
+        (header.load & 3u) || header.load < NB_LOAD_MIN || header.load >= NB_RAM_END ||
+        header.entry != header.load || header.bytes < 32u || (header.bytes & 3u) ||
         header.bytes > NB_RAM_END - header.load) return "RAM layout rejected";
+    uint32_t payload_at = sizeof header;
+#ifdef NETBOOT_SHARED_NOR
+    if (!memcmp(header.magic, "KRB2", 4)) {
+        const char *error = install_slot(object, info, &header, &payload_at);
+        if (error) return error;
+    } else
+#endif
+    if (memcmp(header.magic, "KRB1", 4) || header.reserved[0] ||
+        header.bytes != info.bytes - sizeof header) return "Image layout rejected";
     message("Downloading to RAM");
     uint8_t *target = (void *)(uintptr_t)header.load;
 #ifdef NETBOOT_CATALOG
     if (legacy_catalog == LEGACY_CACHED) legacy_catalog = LEGACY_STALE;
 #endif
-    if (kura_object_read(&client, object, info, NB_HEADER_BYTES, target, header.bytes) != KURA_OBJECT_PENDING ||
+    if (kura_object_read(&client, object, info, payload_at, target, header.bytes) != KURA_OBJECT_PENDING ||
         !wait_object()) return "Firmware read failed";
     message("Checking firmware");
     if (!verify_sha(header.digest, target, header.bytes)) return "Firmware SHA mismatch";
     if (memcmp(target, "\x04\x81\x80\x00", 4)) return "Entry rejected";
+#ifdef NETBOOT_SHARED_NOR
+    {
+        const char *error;
+        if (header.bytes > slot_remaining(slot_table.parts, header.reserved[0])) {
+            struct nb_catalog_row row = {0};
+            memcpy(row.title, title, sizeof row.title);
+            for (unsigned i = 0; i < sizeof row.object && object[i]; ++i) row.object[i] = object[i];
+            memcpy(row.manifest_sha, manifest_sha, sizeof row.manifest_sha);
+            error = nor_ready();
+            if (!error) error = remember_network(&row);
+        } else {
+            error = install_local(&header, title, target);
+        }
+        if (error) return error;
+    }
+#endif
     *entry = header.entry;
     return 0;
 }
@@ -271,18 +319,28 @@ static const char *load_ram(const char *object, const uint8_t manifest_sha[32], 
 #define NETBOOT_XIP_EXEC_MIN 0u
 #endif
 
-static void jump_to_ram(uint32_t entry)
+static void jump_to_ram(uint32_t entry, int release_select)
 {
+    /* SEL belongs to the picker. On a fast local load its release can otherwise
+     * reach Drumlab as a fresh press and put the pads into pattern-chain mode. */
+    while (release_select && (fm1_in.buttons & (1u << BTN_SEL))) platform_poll();
     lcd_sync();
     fm1_audio_stop();
     usb_detach();
     fm1_irq_off();
     FM1_T5_CON = 0;
     bootguard_clear(&bootguard);
+#ifdef NETBOOT_SHARED_NOR
+    fm1_guard_pc(NETBOOT_XIP_EXEC_MIN, FL_XIP(NB_SLOT_HI) - 1u, entry, NB_RAM_END - 1u);
+#else
     fm1_guard_pc(NETBOOT_XIP_EXEC_MIN, (uint32_t)(uintptr_t)_etext, entry, NB_RAM_END - 1u);
+#endif
     /* The entry stub is still on our stack when the target installs its own USP and SSP.
      * Keep the lower guards and extend both upper bounds to the application RAM limit. */
     fm1__dbg_unlock();
+    /* The target owns low SRAM again. Its .bss may include our old stack
+     * guard pages; the target installs its own fences during startup. */
+    FM1_C0_WR_LIMIT_EN &= ~3u;
     FM1_EMU_USP_H = NB_RAM_END - 1u;
     FM1_EMU_SSP_H = NB_RAM_END - 1u;
     __asm__ volatile("csync" ::: "memory");
@@ -605,11 +663,50 @@ static void wifi_setting(void)
     }
 }
 
+#ifdef NETBOOT_SHARED_NOR
+static int boot_manager_requested(void)
+{
+    const uint32_t keys = (1u << BTN_HOME) | (1u << BTN_EDIT);
+    /* Timer 5 scans the matrix. Give the debouncer a full startup window. */
+    uint32_t start = fm1_ms;
+    while (fm1_ms - start < 30u) platform_poll();
+    if ((fm1_in.buttons & keys) != keys) return 0;
+    draw_heading("FIRMWARE");
+    lcd_sync();
+    while (fm1_in.buttons & keys) platform_poll();
+    return 1;
+}
+#endif
+
 static void app_main(void)
 {
     unsigned count = 0, selected = 0, action = CHOOSE_FIRMWARE;
     const char *status = 0;
     int refresh = 1;
+#ifdef NETBOOT_SHARED_NOR
+    int local_menu = 0;
+    int manager = boot_manager_requested();
+    if (!manager && network_record_ok()) {
+        /* Snapshot before install_slot can invalidate the previous flash record. */
+        struct nb_catalog_row row = network_record()->row;
+        char object[sizeof row.object + 1u] = {0};
+        memcpy(object, row.object, sizeof row.object);
+        uint32_t entry;
+        status = ensure_transport() ? load_ram(object, row.manifest_sha, &entry, row.title)
+                                    : "Network unavailable";
+        if (!status) {
+            transport_close();
+            jump_to_ram(entry, 0);
+        }
+        refresh = 0;
+        draw_menu(0, 0, status, 0, CHOOSE_FIRMWARE);
+    } else if (!manager && local_record_ok()) {
+        uint32_t entry;
+        status = load_local(&entry);
+        if (!status) jump_to_ram(entry, 0);
+        local_menu = 1; /* Keep a damaged installation recoverable while offline. */
+    }
+#endif
 #ifdef NETBOOT_USB_TEST
     int icons = 0; /* The USB replay fixture serves catalog and image requests only. */
 #else
@@ -620,10 +717,30 @@ static void app_main(void)
         if (refresh) {
             draw_heading("FIRMWARE");
             draw_footer(CHOOSE_FIRMWARE);
+#ifdef NETBOOT_SHARED_NOR
+            if (!local_menu) {
+                status = fetch_catalog();
+                if (status && local_record_ok()) local_menu = 1;
+            }
+            if (local_menu) {
+                memset(catalog_rows, 0, sizeof catalog_rows);
+                memcpy(catalog_rows[0].title, local_record()->title, sizeof catalog_rows[0].title);
+                memcpy(catalog_rows[1].title, "Kura library", 13);
+                catalog_count = 2;
+                if (!status) status = "Installed on FM-1";
+                icons = 0;
+            }
+#else
             status = fetch_catalog();
+#endif
             selected = 0;
             action = (fm1_in.buttons & (1u << BTN_HOME)) ? CHOOSE_SETTING : CHOOSE_FIRMWARE;
-            count = status ? 0 : catalog_count;
+            count = catalog_count; /* fetch_catalog resets the count on entry */
+#ifdef NETBOOT_SHARED_NOR
+            if (!local_menu && status) count = 0;
+#else
+            if (status) count = 0;
+#endif
             refresh = 0;
             previous = fm1_in.buttons;
             draw_menu(count, selected, status, icons, action);
@@ -655,11 +772,19 @@ static void app_main(void)
                 icon_cancel();
                 icon_state = ICON_NONE;
                 wifi_setting();
+#ifdef NETBOOT_SHARED_NOR
+                local_menu = 0;
+                icons = 1;
+#endif
                 refresh = 1;
             }
             continue;
         }
-        if (count && (pressed & (1u << BTN_EDIT))) {
+        if (count && (pressed & (1u << BTN_EDIT))
+#ifdef NETBOOT_SHARED_NOR
+            && !local_menu
+#endif
+        ) {
             icons = !icons;
             if (!icons) icon_cancel();
             draw_menu(count, selected, status, icons, action);
@@ -688,6 +813,21 @@ static void app_main(void)
             }
         }
         if (pressed & (1u << BTN_SEL)) {
+#ifdef NETBOOT_SHARED_NOR
+            if (local_menu) {
+                if (selected) {
+                    local_menu = 0;
+                    icons = 1;
+                    refresh = 1;
+                } else {
+                    uint32_t entry;
+                    status = load_local(&entry);
+                    if (!status) jump_to_ram(entry, 1);
+                    draw_menu(count, selected, status, icons, action);
+                }
+                continue;
+            }
+#endif
             if (!count) {
                 refresh = 1;
                 continue;
@@ -697,6 +837,22 @@ static void app_main(void)
             const struct nb_catalog_row *row = &catalog_rows[selected % NB_CATALOG_PAGE_ROWS];
             char object[sizeof row->object + 1u] = {0};
             memcpy(object, row->object, sizeof object - 1u);
+#ifdef NETBOOT_NATIVE_INSTALLER
+            message("SEL: install  HOME: cancel");
+            uint32_t buttons = fm1_in.buttons;
+            for (;;) {
+                platform_poll(); transport_poll();
+                uint32_t next = fm1_in.buttons;
+                uint32_t edge = next & ~buttons;
+                buttons = next;
+                if (edge & (1u << BTN_HOME)) { status = "Canceled"; break; }
+                if (edge & (1u << BTN_SEL)) {
+                    status = ensure_transport() ? ni_install(object, row->manifest_sha) : "Network unavailable";
+                    if (!status) { transport_close(); fm1_reboot(); }
+                    break;
+                }
+            }
+#else
             size_t title_length = 0;
             while (title_length < sizeof row->title && row->title[title_length]) ++title_length;
             if (title_length >= 6 && !memcmp(row->title + title_length - 6, " [NOR]", 6)) {
@@ -711,13 +867,14 @@ static void app_main(void)
                 continue;
             }
             uint32_t entry;
-            status = ensure_transport() ? load_ram(object, row->manifest_sha, &entry)
+            status = ensure_transport() ? load_ram(object, row->manifest_sha, &entry, row->title)
                                         : "Network unavailable";
             if (fm1_in.buttons & (1u << BTN_HOME)) status = "Canceled";
             if (!status) {
                 transport_close();
-                jump_to_ram(entry);
+                jump_to_ram(entry, 1);
             }
+#endif
             previous = fm1_in.buttons;
             draw_menu(count, selected, status, icons, action);
         }
@@ -735,11 +892,11 @@ static void app_main(void)
             uint32_t entry;
             message("Connecting to Kura");
             const char *error = "Network unavailable";
-            if (transport_open()) error = load_ram(nb_object, nb_manifest_sha, &entry);
+            if (transport_open()) error = load_ram(nb_object, nb_manifest_sha, &entry, 0);
             transport_close();
             if (fm1_in.buttons & (1u << BTN_HOME)) message("Canceled. SEL: retry");
             else if (error) message(error);
-            else jump_to_ram(entry);
+            else jump_to_ram(entry, 1);
         }
         down = sel;
     }

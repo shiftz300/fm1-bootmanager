@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from netboot import (LOAD, OUT, ROOT, TEST_CATALOG_KEY, build_launcher, compile_image, icon_key,
-                     inspect_file, pack, pack_catalog, pack_icon, tool)
+                     inspect_file, launcher_area, pack, pack_catalog, pack_icon, tool)
 
 sys.path.insert(0, str(ROOT / "tests"))
 from netboot_test import build_server
@@ -107,10 +107,13 @@ def main():
     parser.add_argument("--build-only", action="store_true", help="build the AppKit simulator without a launcher")
     parser.add_argument("--firmware", action="append", nargs=2, metavar=("TITLE", "KRB"), default=[])
     parser.add_argument("--artwork", action="append", nargs=2, metavar=("TITLE", "IMAGE"), default=[])
-    parser.add_argument("--catalog", default="fm1-catalog", help="Kura catalog object name")
+    parser.add_argument("--shared-nor", action="store_true", help="run the reusable launcher with encrypted 1 MiB NOR")
+    parser.add_argument("--catalog", help="Kura catalog object name")
     parser.add_argument("--node-config", type=Path, help="connect to an existing Kura node using this JSON")
     parser.add_argument("--check", action="store_true", help="verify loopback paging and launch without opening a window")
     args = parser.parse_args()
+    if args.catalog is None:
+        args.catalog = "fm1-shared" if args.shared_nor else "fm1-catalog"
     if sys.platform != "darwin":
         parser.error("the native front end uses macOS AppKit")
     if args.node_config and (args.firmware or args.artwork or args.check):
@@ -123,7 +126,11 @@ def main():
         parser.error("netboot needs --kura and --dock checkouts")
     kura, dock = args.kura.resolve(), args.dock.resolve()
     executable = build_frontend(emu)
-    launcher = build_launcher(None, args.catalog, args.node_config, dock, kura, local_emu=True)
+    launcher = build_launcher(None, args.catalog, args.node_config, dock, kura, local_emu=True, shared=args.shared_nor)
+    if args.shared_nor:
+        area = launcher.with_suffix(".area")
+        area.write_bytes(launcher_area(launcher.read_bytes()))
+        launcher = area
     mailbox = mailbox_address()
     if args.node_config:
         config = json.loads(args.node_config.read_text())

@@ -4,7 +4,11 @@ A standalone firmware picker for the M‑VAVE FM-1. The offline picker boots ind
 
 ![The FM-1 boot menu displaying the Wave Test and Grid Test firmware cards](docs/boot-menu.png)
 
-Turn **SELECT** or **PRESETS** to move between firmware cards. Press **SEL** to boot the selected image. Hold **HOME** during the brief startup window to stay in the manager. By default a cold start opens the menu. The two example applications also return to the menu when **HOME** is pressed.
+Turn **SELECT** or **PRESETS** to move between firmware cards. Press **SEL** to boot the selected image. By default, a cold start boots the first firmware in the build. Hold **HOME + EDIT** while powering on to open the picker. The two example applications also return to the menu when **HOME** is pressed.
+
+## Install original firmware for offline use
+
+The [native installer](docs/native-install.md) installs original FM-1 packages, SLOOP application areas and standalone RAM firmware into their normal on-device layout. The Kura firmware picker runs in SRAM during installation. Normal cold boot runs the installed application with Kura disconnected.
 
 ## Build and run
 
@@ -25,7 +29,7 @@ python3 tools/build.py --bin "Wave Test" 0x02020000 build/wave-test.bin \
 
 ## Offline startup and fallback
 
-`python3 tools/build.py --demo --autoboot "Grid Test"` preselects a local firmware for cold boot. The boot manager checks the images and the selection before handing off. Hold **HOME** during power-on to open the menu. A watchdog reset returns to the picker, and a software reboot from the firmware opens the menu. A firmware that stalls with its watchdog disabled needs a power cycle with **HOME** held.
+`python3 tools/build.py --demo --autoboot "Grid Test"` preselects a local firmware for cold boot. The boot manager checks the images and the selection before handing off. Hold **HOME + EDIT** during power-on to open the menu. A watchdog reset returns to the picker, and a software reboot from the firmware opens the menu. A firmware that stalls with its watchdog disabled needs a power cycle with **HOME + EDIT** held.
 
 Run `python3 tools/boot_probe.py build/fm1-bootmanager_xip.bin --live /path/to/fm1-live` to measure the first sustained LCD change in a 1 MiB simulated NOR. On a menu image add `--select-ms 1000` to start timing at SEL. The measurement includes a firmware's splash screen if it has one. Automatic boot is timed from the emulated SPL handoff. The probe measures display time on the emulated clock.
 
@@ -42,9 +46,17 @@ The launcher downloads only the selected firmware, directly into SRAM at `0x01C0
 
 The paged KRC2 directory is one Kura object with a 56-byte header and 560-byte pages. Each page holds up to six entries and fits in one KOW1 range request. The format allows up to 179,754 entries within Kura’s 16 MiB object limit. HMAC-SHA-256 authenticates the header and binds each page to its index and publication. The loader pins page reads to one Kura generation. Returning from **Setting** loads the current directory generation. Older KRC1 directories are still readable. Repack and publish them as KRC2 to fetch pages on demand.
 
-Before jumping, the launcher checks the selected image against its directory entry, board, ABI, RAM bounds and payload SHA-256. KRB1 targets link for SRAM using the included board support. Netboot performs zero NOR erase or program operations.
+Before jumping, the launcher checks the selected image against its directory entry, board, ABI, RAM bounds and payload SHA-256. KRB1 targets link for SRAM using the included board support. A standalone KRB1 RAM boot performs zero NOR erase or program operations.
 
-### Experimental SLOOP 3.4.4 boot
+### Shared NOR launcher
+
+Install the personalized **fm1-bootmanager.area** once using m-bootloader's MIDI mode and M-Flasher. The website prepares it under **下载通用启动器 .area**. Publish SLOOP 3.4.4 (**通用启动器 · NOR 缓存**) to the Kura SD card and select it on the FM-1. A previous hybrid installation needs this one-time launcher change. The same launcher can run standalone RAM entries from the **fm1-shared** catalog.
+
+The resident application has 60 KiB at physical NOR offsets `[0x4000, 0x13000)`. A separate 4 KiB sector at `0x13000` stores an authenticated local installation record. The next 400 KiB, `[0x14000, 0x78000)`, cache verified XIP code and read-only assets. On SEL, the launcher hashes each listed extent and retrieves it only if its contents differ. It updates changed 4 KiB sectors and verifies the mapped bytes before handoff. After an interrupted update, selecting the firmware again repairs differing sectors. For SLOOP the launcher remembers the signed selection and fetches its RAM payload from Kura automatically on later boots. For KRB2 packages whose RAM payload fits in the sectors left between their XIP extents, or standalone KRB1 firmware up to 400 KiB, SEL installs the complete RAM payload in these sectors and commits an authenticated record after readback. On the next boot, the installed firmware starts automatically with no network discovery. To change firmware, hold **HOME + EDIT** at power-on, then release both keys to open the Kura directory. An empty slot opens the directory automatically. One complete local installation is retained. A torn record or a payload with the wrong SHA cannot boot. SLOOP retains its sample bank address and the FM6, SYN and project banks following the slot. Other XIP firmware requires a profile targeting this region and compatible save addresses.
+
+`python3 tools/import_firmware.py ORIGINAL.area OUTPUT --target shared` generates the KRB2 package for the pinned SLOOP release using Git and Python. The release adapter also runs by default for this input. For source reproduction, see [the shared-slot adapter](docs/sloop-shared.md). Exercise the encrypted flash model and two XIP guests with `python3 tests/shared_nor_test.py --dock DOCK --kura KURA --emu-source FM1_EMU --sloop-area ORIGINAL.area` using the SPI DMA emulator patch below.
+
+### Legacy paired SLOOP 3.4.4 boot
 
 `tools/sloop3_boot.py` prepares a hybrid image from the original plaintext SLOOP 3.4.4 release `.area`. The boot manager occupies part of the space previously used by SLOOP's compressed RAM program. SLOOP's XIP code, tables and factory sample bank stay at their original addresses. Selecting SLOOP fetches its original RAM program from Kura and hands off through a small entry stub that supplies SLOOP's expected clock argument.
 
@@ -112,10 +124,27 @@ Boot Manager identifies the release by SHA-256 and writes the firmware and its p
 | Original file | Generated firmware |
 |---|---|
 | Drumlab 1.0.0-graduationday FWSC or its exact application BIN | KRB1 RAM port. Set `JIELI_TOOLCHAIN` once. The importer downloads and verifies the pinned upstream source archive, or uses `--drumlab-source` with the same archive for offline builds. Use `--target native` with the full FWSC to retain the original simulator package. |
-| SLOOP 3.4.4 beta `.area` | KRB1 hybrid RAM image. The profile records the required resident XIP ranges. To generate the paired area and its single-entry catalog, add `--sloop-launcher local` with `--node-config`, `--dock` and `--kura`. Use `wifi` for the hardware launcher configuration. |
+| SLOOP 3.4.4 beta `.area` | KRB2 shared NOR image by default. Select `--target hybrid` for the KRB1 hybrid RAM image. The profile records the required resident XIP ranges. To generate the paired area and its single-entry catalog, add `--sloop-launcher local` with `--node-config`, `--dock` and `--kura`. Use `wifi` for the hardware launcher configuration. |
 | M‑VAVE V16/V15, Clipper, X0X, Jangada and FRASIL FWSC releases pinned in `profiles/firmware/` | Original FWSC and a native simulator profile. |
 
-With `--node-config` or `FM1_CATALOG_KEY`, the importer also writes signed objects under `kura/`. `--artwork` attaches an optional cover. The signed profile records a content-based publication ID so a new build can have its own object names while the firmware retains its save identity. For KRB1, `catalog-entry.json` identifies the image and its manifest for inclusion in a multi-entry catalog. The signed export also generates a standalone catalog named `fm1-import`, or `fm1-sloop3` for SLOOP. The importer writes local files. To publish, use `firmware_profiles.py publish` with the publication ID shown in the signed profile filename, then publish the intended catalog. SLOOP's generated single-entry catalog is for the paired launcher.
+Use `--target ram` to require a standalone KRB1. For example, `python3 tools/import_firmware.py drumlab.fwsc build/drumlab-ram --target ram` rebuilds the port from its pinned source. An unsupported release or an image requiring resident XIP exits before creating the output directory.
+
+#### Standalone RAM port results
+
+The FM-1 can receive 462,160 payload bytes at `0x01c0f000`. After handoff, the application can also use lower SRAM. Code, constants, writable data, audio buffers and stacks must fit together below the board data at `0x01c7fd50`.
+
+| Pinned release | Result of standalone conversion |
+|---|---|
+| Drumlab 1.0.0-graduationday | 196,740-byte KRB1 including its 64-byte header. Local settings and projects last for the session. |
+| [Clipper 1.3.1](https://github.com/isod89/clipper-fm1/tree/7bc15a950a8b3fd51aec280514905448e4faaf1b) | SRAM link exceeds capacity by 411,132 bytes. The wavetable spectra alone occupy 131,072 bytes. |
+| [X0X 1.3.1](https://github.com/charlesvestal/fm1-x0x/tree/37dbb026c7445a04f01b1c77e23fbdf8d362450e) | Exceeds capacity by 345,856 bytes. The delay line uses 176,400 bytes and the two built-in breaks use 110,250 bytes together. |
+| [Jangada 1.0.1](https://github.com/zednaked/jangada/tree/46e6c2c2ed94b609918aa6f5f7381fac915ffc45) | Exceeds capacity by 330,776 bytes. The delay line uses 131,072 bytes and the factory sample bank uses 124,650 bytes. |
+| [FRASIL 3.4.1](https://github.com/styvesgoupil/frasil/tree/dd3cd7d11ce16b1cf345daf6b8d06a9cc7d31697) | Exceeds capacity by 271,828 bytes. Its runtime pool occupies 338,476 bytes. |
+| M-VAVE V15 / V16 | The extracted application binaries occupy 581,564 / 597,928 bytes respectively, before runtime buffers. The available release packages contain binaries; a RAM link requires relocatable code. |
+
+The four source trials used pi32v2 LLVM 23.1.6, `-Oz -flto -fdata-sections` for the C units and `--gc-sections -e _start` at link time. For the fit test, the linker packed the upstream application's sections into one 523,600-byte region starting at `0x01c00000`, with no space deducted for stacks or loader staging. The reported overflows are lower bounds for those builds. Shortening the launcher or compressing the transfer alone cannot close these runtime deficits.
+
+With `--node-config` or `FM1_CATALOG_KEY`, the importer also writes signed objects under `kura/`. `--artwork` attaches an optional cover. The signed profile records a content-based publication ID so a new build can have its own object names while the firmware retains its save identity. For KRB1, `catalog-entry.json` identifies the image and its manifest for inclusion in a multi-entry catalog. The signed export generates a single-entry catalog named `fm1-shared` for shared NOR, `fm1-sloop3` for legacy hybrid SLOOP, or `fm1-import` for standalone RAM. The importer writes local files. To publish, use `firmware_profiles.py publish` with the publication ID shown in the signed profile filename, then publish the intended catalog. Merge the entry into the appropriate existing catalog when adding a firmware to a populated card.
 
 ### Open the SD card library in the macOS simulator
 
@@ -280,7 +309,7 @@ One run transferred a 256 KiB test image in 2.97 s with a one-request window and
 
 Build the publication with `pack --incremental` to include SHA-256 hashes for each 4 KiB sector. Supply the previous staged XIP image with `stage --reuse build/previous_xip.bin` and choose a new output path. The host checks every reused sector against the trusted catalog and verifies the full reconstructed firmware before writing the new image. Older catalogs still support a full fetch.
 
-`stage --autoboot` configures the staged firmware for offline startup. Use a base built by the current build tool. `stage --json` reports the connection, catalog, download, verification and image output times, plus the downloaded and reused byte counts.
+Staged FBL2 images start the selected firmware automatically. `stage --autoboot` requires an autoboot-capable base. Use a base built by the current build tool. `stage --json` reports the connection, catalog, download, verification and image output times, plus the downloaded and reused byte counts.
 
 ## Design boundaries
 

@@ -1,0 +1,29 @@
+--- a/fw/ram.ld
++++ b/fw/ram.ld
+@@ -11,16 +11,21 @@
+   boot (rw)  : ORIGIN = 0x01C02000, LENGTH = 0x9000
+   low  (rw)  : ORIGIN = 0x01C0B000, LENGTH = 0x25000
+   slot (rwx) : ORIGIN = 0x01C30000, LENGTH = 0x4FD80
+-  xip  (rx)  : ORIGIN = 0x02000400, LENGTH = 0x3B000   /* the flash window: the area from 0x400 (the projects at 0x40000) */
++  xip  (rx)  : ORIGIN = 0x02010000, LENGTH = 0x35000   /* ends before the factory sample bank */
+ }
+ SECTIONS {
+   /* the interface's code and its tables, run and read from the flash window (3.0B10): never while a save has the
+    * window off (fw/main.c). The image: the stub at 0x120, this at 0x400, then the RAM image (fw/xip.ld) */
+   .xtext : {
+-    */ui.o(.text* .rodata*) */gfx.o(.text* .rodata*) */fonts.o(.text* .rodata*) */presets.o(.text* .rodata*)
+-    */preset_data.o(.text* .rodata*) */engdesc.o(.text* .rodata*) */project.o(.text* .rodata*) */harmony.o(.text* .rodata*)
+-    */project.o(.text* .rodata*) */main.o(.rodata*) */sloopimport.o(.text* .rodata*) */sloop_kinds.o(.text* .rodata*) */usersnd.o(.text* .rodata*) */xbank.o(.text* .rodata*) */vis.o(.text* .rodata*) */slice_scan.o(.text* .rodata*) */demo_song.o(.text* .rodata*) */drumkits.o(.text* .rodata*)
+-    *(.xtext*)
++    *(.xtext*) */main.o(.rodata*)
++    */ui.o(.text*) */gfx.o(.text*) */fonts.o(.text*) */presets.o(.text*)
++    */preset_data.o(.text*) */engdesc.o(.text*) */project.o(.text*) */harmony.o(.text*)
++    */sloopimport.o(.text*) */sloop_kinds.o(.text*) */usersnd.o(.text*) */xbank.o(.text*)
++    */vis.o(.text*) */slice_scan.o(.text*) */demo_song.o(.text*) */drumkits.o(.text*)
++    */ui.o(.rodata*) */gfx.o(.rodata*) */fonts.o(.rodata*) */presets.o(.rodata*)
++    */preset_data.o(.rodata*) */engdesc.o(.rodata*) */project.o(.rodata*) */harmony.o(.rodata*)
++    */sloopimport.o(.rodata*) */sloop_kinds.o(.rodata*) */usersnd.o(.rodata*) */xbank.o(.rodata*)
++    */vis.o(.rodata*) */slice_scan.o(.rodata*) */demo_song.o(.rodata*) */drumkits.o(.rodata*)
+     . = ALIGN(4);
+   } > xip
+   .entry : { KEEP(*(.entry)) } > slot

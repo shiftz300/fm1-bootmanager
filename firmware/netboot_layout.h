@@ -7,6 +7,12 @@
 #define NB_LOAD_MIN  0x01C0F000u
 #define NB_RAM_END   0x01C7FD50u
 #define NB_HEADER_BYTES 64u
+/* Physical NOR offsets. End before the SLOOP FM6/SYN user banks. */
+#define NB_LOCAL_RECORD 0x13000u
+#define NB_SLOT_LO 0x14000u
+#define NB_SLOT_HI 0x78000u
+#define NB_SLOT_PARTS 4u
+#define NB_SECTOR 4096u
 #define NB_BOARD_FM1 1u
 #define NB_ABI_FELUCCA 1u
 #define NB_CATALOG_HEADER 56u
