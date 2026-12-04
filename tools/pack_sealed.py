@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import compact_sloop
 import compact_stage
 import compact_xip
-from netboot import ROOT, pack_catalog, pack_icon, read_key
+from netboot import ROOT, pack_catalog, pack_icon, read_key, rf_calibration_copy
 
 CATALOG = "fm1-sealed"
 HEADER = 80
@@ -46,7 +46,10 @@ def pack(args):
         if not separator or not filename or title in covers:
             raise ValueError("Provide at most one Title=/path/to/cover per firmware")
         covers[title] = Path(filename)
+    calibration = rf_calibration_copy(values)
     installer = args.installer.read_bytes()
+    if calibration is not None and installer.count(calibration) != 1:
+        raise ValueError("Build the native installer with this configuration using --radio-config")
     if b"fm1-sealed\0" not in installer:
         raise ValueError("Build the APP1 with --native --sealed")
     rows = []
@@ -56,7 +59,7 @@ def pack(args):
         publish = work / "objects"
         publish.mkdir()
         stage, installer_name = compact_stage.build_fetch(
-            work / "radio", args.dock, args.kura, installer
+            work / "radio", args.dock, args.kura, installer, calibration
         )
         (publish / installer_name).write_bytes(installer)
         packed = compact_sloop.compress(stage, work, args.upkr)

@@ -50,7 +50,7 @@ def pairing(config):
     )
 
 
-def build_fetch(work, dock, kura, installer):
+def build_fetch(work, dock, kura, installer, rf_copy=None):
     if (
         not 228 <= len(installer) <= 0x10000
         or not installer.startswith(nb.ENTRY_PREFIX)
@@ -64,6 +64,10 @@ def build_fetch(work, dock, kura, installer):
         raise ValueError("Use an unpaired native installer")
     digest = sha256(installer).digest()
     name = "fm1m-" + digest.hex()[:24]
+    calibration = (
+        f"static const uint8_t stage_rf_copy[100] = {nb.c_bytes(rf_copy)};\n"
+        "#define STAGE_RF_COPY stage_rf_copy\n" if rf_copy is not None else ""
+    )
     work.mkdir()
     (work / "stage_config.h").write_text(
         "struct stage_pair {char marker[16]; uint32_t ip; uint16_t port; char ssid[33],password[65]; "
@@ -72,6 +76,7 @@ def build_fetch(work, dock, kura, installer):
         f'#define STAGE_OBJECT "{name}"\n#define STAGE_BYTES {len(installer)}u\n'
         f"#define STAGE_PAIR_AT {installer.index(marker)}u\n"
         f"static const uint8_t stage_hash[32]={nb.c_bytes(digest)};\n"
+        + calibration
     )
     (work / "ble_rf_tables.h").write_bytes(
         (nb.PLATFORM / "hal/ble_rf_tables_v15.h").read_bytes()

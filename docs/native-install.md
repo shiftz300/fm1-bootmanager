@@ -122,6 +122,18 @@ kura-object "$KURA_HOST" put fm1-sealed ./kura-objects/fm1-sealed
 
 This build and publication flow uses the CLI. The existing browser installer continues to use its native and resident catalogs.
 
+### Recovering radio calibration
+
+Some firmware layouts leave no readable RF calibration in the active flash VM. Use a verified earlier 1 MiB backup of the **same FM-1** to generate a private pairing configuration with a validated copy of its RF records.
+
+```sh
+python3 tools/netboot.py recover-radio ./device.json ./earlier-nor.bin ./device-rf.json
+python3 ../fm1-bootmanager-website/scripts/build-sloop-template.py --native --sealed \
+  --radio-config ./device-rf.json . "$FM1_DOCK" ../kura ./sealed-installer.app1
+```
+
+Use `device-rf.json` with `pack_sealed.py`. The compact entry and fetched installer prefer valid calibration from the device's NOR and use the copy if the live VM lacks it. Each new firmware carries the copy inside its application image.
+
 ### Backups and recovery
 
 Before any erase, the installer checks the entire target and its pairing. It writes the original 1 MiB NOR to Kura in sixteen encrypted 64 KiB objects and commits a signed manifest. The first 16 KiB and the final 4 KiB remain intact during installation. Different layouts can place code over the outgoing firmware's project or save area. The backup lets you restore the outgoing firmware and its data together.

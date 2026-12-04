@@ -286,6 +286,54 @@ def build_radio_source(dock_port, output_dir):
     return source
 
 
+def rf_calibration_copy(values):
+    if "rf_calibration_copy" not in values:
+        return None
+    copy = bytes.fromhex(values["rf_calibration_copy"])
+    if (len(copy) != 100 or copy[0] not in (0xAA, 0xAB, 0xAC, 0xAD) or
+            crc_hqx(copy[:-2], 0) != int.from_bytes(copy[-2:], "little") or
+            crc_hqx(copy[30:94], 0) != int.from_bytes(copy[94:96], "little")):
+        raise ValueError("Invalid FM-1 RF calibration copy")
+    return copy
+
+
+def radio_config_from_backup(config, flash):
+    if len(flash) != 0x100000:
+        raise ValueError("Expected a full 1 MiB FM-1 NOR backup")
+    # FM-1 VM candidates and calibration record sizes from Dock's ble_vm.h.
+    sizes = {106: 2, 107: 7, 108: 20, 187: 68}
+    candidates = ((0xE8000, 0x1000, 0xAC), (0xE7000, 0x1000, 0xAD),
+                  (0x93000, 0x2000, 0xAA), (0x95000, 0x2000, 0xAB))
+    for start, length, mark in candidates:
+        vm = flash[start:start + length]
+        if vm[:4] != b"\x55\xaa\xaa\x55":
+            continue
+        records, offset = {}, 4
+        while offset + 4 <= length:
+            check, low, middle, high = vm[offset:offset + 4]
+            size = middle >> 4 | high << 4
+            number = low | (middle & 15) << 8
+            end = offset + 4 + size
+            payload = vm[offset + 4:end]
+            if end > length or crc_hqx(payload, 0) & 255 != check:
+                break
+            if number in sizes:
+                if size == sizes[number]:
+                    records[number] = payload
+                else:
+                    records.pop(number, None)
+            offset = end
+        if records.keys() != sizes.keys():
+            continue
+        record = records[187]
+        if crc_hqx(record[:64], 0) != int.from_bytes(record[64:66], "little"):
+            continue
+        copy = bytes([mark]) + b"".join(records[key] for key in sizes)
+        copy += crc_hqx(copy, 0).to_bytes(2, "little")
+        return {**config, "rf_calibration_copy": copy.hex()}
+    raise ValueError("No complete RF calibration in this FM-1 backup")
+
+
 def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_region=None, shared=False):
     test = config is None
     radio = not test and not local_emu
@@ -317,12 +365,8 @@ def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_r
                 type(port) is not int or not 1 <= port <= 65535 or
                 int(host) >> 24 in (0, 127) or int(host) >> 24 >= 224):
             raise ValueError("Invalid Wi-Fi or IPv4 configuration")
-        if "rf_calibration_copy" in values:
-            copy = bytes.fromhex(values["rf_calibration_copy"])
-            if (len(copy) != 100 or copy[0] not in (0xAA, 0xAB, 0xAC, 0xAD) or
-                    crc_hqx(copy[:-2], 0) != int.from_bytes(copy[-2:], "little") or
-                    crc_hqx(copy[30:94], 0) != int.from_bytes(copy[94:96], "little")):
-                raise ValueError("Invalid FM-1 RF calibration copy")
+        copy = rf_calibration_copy(values)
+        if copy is not None:
             fields += [f"static const uint8_t nb_rf_copy[100] = {c_bytes(copy)};",
                        "#define NB_RF_COPY nb_rf_copy"]
         fields += [f"#define NB_IP {int(host):#010x}u", f"#define NB_PORT {port}u",
@@ -397,6 +441,10 @@ def main():
     icon.add_argument("image", type=Path, help="PNG, JPEG or WebP artwork")
     icon.add_argument("firmware", type=Path, help="KRB1 firmware this artwork belongs to")
     icon.add_argument("--output", type=Path, required=True)
+    recovery = ops.add_parser("recover-radio", help="add RF calibration from this FM-1's backup to a private config")
+    recovery.add_argument("config", type=Path)
+    recovery.add_argument("backup", type=Path)
+    recovery.add_argument("output", type=Path)
     launcher = ops.add_parser("launcher", help="build an FM-1 launcher")
     launcher.add_argument("image", type=Path, nargs="?", help="legacy single-image launcher")
     launcher.add_argument("--catalog", metavar="OBJECT", help="Kura object containing the firmware directory")
@@ -428,6 +476,13 @@ def main():
             manifest = inspect_file(args.firmware)
             args.output.write_bytes(pack_icon(args.image, manifest, key))
             print(f"{args.output}: Kura object {icon_key(manifest)}")
+        elif args.command == "recover-radio":
+            config = radio_config_from_backup(
+                json.loads(args.config.read_text()), args.backup.read_bytes()
+            )
+            with os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as dest:
+                json.dump(config, dest)
+                dest.write("\n")
         else:
             if args.shared_nor and args.catalog is None and args.image is None:
                 args.catalog = "fm1-shared"

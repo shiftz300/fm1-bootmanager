@@ -59,8 +59,14 @@ static int wait_read(void) {
 static int fetch(const struct stage_pair *pair) {
     struct ble_vm_info info;
     struct ble_rf_trims trims;
-    if (!ble_vm_scan(read_trim, 0, &info, &trims, 0, 0))
+    if (!ble_vm_scan(read_trim, 0, &info, &trims, 0, 0)) {
+#ifdef STAGE_RF_COPY
+        if (!ble_rf_copy_ok(STAGE_RF_COPY)) return 0;
+        ble_rf_copy_get(STAGE_RF_COPY, &trims);
+#else
         return 0;
+#endif
+    }
     uint32_t t = fm1_ticks();
     while (fm1_ticks() - t < 3000000u * FM1_TICKS_PER_US)
         fm1_wdt_feed();
