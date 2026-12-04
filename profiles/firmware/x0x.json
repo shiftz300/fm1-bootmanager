@@ -1,0 +1,11 @@
+{
+  "id": "x0x",
+  "title": "X0X",
+  "version": "1.3.1",
+  "source": "https://github.com/charlesvestal/fm1-x0x/releases/tag/v1.3.1",
+  "boot": {
+    "method": "native-fwsc",
+    "sha256": "bf42d520804739ce298ebbfdb13176731851b85f95c4c451ce646bc31f91d07b"
+  },
+  "persistence": null
+}

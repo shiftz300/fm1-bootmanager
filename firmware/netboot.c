@@ -154,19 +154,43 @@ static int read_trim(void *unused, uint32_t at, uint8_t *dst, uint32_t bytes)
 }
 static int transport_open(void)
 {
-    struct ble_vm_info info;
-    struct ble_rf_trims trims;
-    if (!ble_vm_scan(read_trim, 0, &info, &trims, 0, 0)) return 0;
-    fm1_ble_rf_init(trims.x106, trims.x107, trims.x108, trims.x187);
-    kn_start(nb_ssid, nb_password, NB_IP, NB_PORT, dma, sizeof dma);
-    uint32_t start = fm1_ms;
-    while (kn_state() == 0 && fm1_ms - start < 50000u &&
-           !(fm1_in.buttons & (1u << BTN_HOME))) {
-        platform_poll();
-        kn_poll();
+    static int radio_started;
+    if (!radio_started) {
+        struct ble_vm_info info;
+        struct ble_rf_trims trims;
+        if (!ble_vm_scan(read_trim, 0, &info, &trims, 0, 0)) {
+#ifdef NB_RF_COPY
+            if (!ble_rf_copy_ok(NB_RF_COPY)) return 0;
+            ble_rf_copy_get(NB_RF_COPY, &trims);
+#else
+            return 0;
+#endif
+        }
+        /* The board Wi-Fi stack allows the radio three seconds to settle at power-on. */
+        uint32_t settle = fm1_ms;
+        while (fm1_ms - settle < 3000u) {
+            platform_poll();
+            if (fm1_in.buttons & (1u << BTN_HOME)) return 0;
+        }
+        fm1_rf_cal_mode = 2;
+        fm1_ble_rf_init(trims.x106, trims.x107, trims.x108, trims.x187);
+        radio_started = 1;
     }
-    if (fm1_in.buttons & (1u << BTN_HOME)) return 0;
-    return kura_fm1_object_open(&client, nb_object_key);
+    uint32_t start = fm1_ms;
+    for (unsigned attempt = 0; attempt < 3 && fm1_ms - start < 60000u; ++attempt) {
+        kn_start(nb_ssid, nb_password, NB_IP, NB_PORT, dma, sizeof dma);
+        while (kn_state() == 0 && fm1_ms - start < 60000u) {
+            platform_poll();
+            if (fm1_in.buttons & (1u << BTN_HOME)) {
+                kn_stop();
+                return 0;
+            }
+            kn_poll();
+        }
+        if (kura_fm1_object_open(&client, nb_object_key)) return 1;
+        kn_stop();
+    }
+    return 0;
 }
 #ifdef NETBOOT_CATALOG
 static int transport_ready(void) { return kn_state() == 1; }
@@ -256,6 +280,13 @@ static void jump_to_ram(uint32_t entry)
     FM1_T5_CON = 0;
     bootguard_clear(&bootguard);
     fm1_guard_pc(NETBOOT_XIP_EXEC_MIN, (uint32_t)(uintptr_t)_etext, entry, NB_RAM_END - 1u);
+    /* The entry stub is still on our stack when the target installs its own USP and SSP.
+     * Keep the lower guards and extend both upper bounds to the application RAM limit. */
+    fm1__dbg_unlock();
+    FM1_EMU_USP_H = NB_RAM_END - 1u;
+    FM1_EMU_SSP_H = NB_RAM_END - 1u;
+    __asm__ volatile("csync" ::: "memory");
+    fm1__dbg_lock();
     fm1_guard_unlock_top();
     uint32_t param = fm1_boot_param();
     __asm__ volatile("csync" ::: "memory");
@@ -579,10 +610,10 @@ static void app_main(void)
     unsigned count = 0, selected = 0, action = CHOOSE_FIRMWARE;
     const char *status = 0;
     int refresh = 1;
-#ifdef NETBOOT_SIM_LIBRARY
-    int icons = 1;
+#ifdef NETBOOT_USB_TEST
+    int icons = 0; /* The USB replay fixture serves catalog and image requests only. */
 #else
-    int icons = 0;
+    int icons = 1;
 #endif
     uint32_t previous = fm1_in.buttons;
     for (;;) {
@@ -666,18 +697,19 @@ static void app_main(void)
             const struct nb_catalog_row *row = &catalog_rows[selected % NB_CATALOG_PAGE_ROWS];
             char object[sizeof row->object + 1u] = {0};
             memcpy(object, row->object, sizeof object - 1u);
-#ifdef NETBOOT_SIM_LIBRARY
-            /* The simulator catalog marks original NOR packages explicitly.
-             * Hand the signed release digest to the host using the idle TX mailbox. */
             size_t title_length = 0;
             while (title_length < sizeof row->title && row->title[title_length]) ++title_length;
             if (title_length >= 6 && !memcmp(row->title + title_length - 6, " [NOR]", 6)) {
+#ifdef NETBOOT_SIM_LIBRARY
                 memcpy(nb_local_emu.tx, row->manifest_sha, 32);
                 __asm__ volatile("" ::: "memory");
                 nb_local_emu.tx_bytes = 0x46575343u; /* FWSC */
+#else
+                status = "NOR: install via USB";
+                draw_menu(count, selected, status, icons, action);
+#endif
                 continue;
             }
-#endif
             uint32_t entry;
             status = ensure_transport() ? load_ram(object, row->manifest_sha, &entry)
                                         : "Network unavailable";

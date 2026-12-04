@@ -1,0 +1,11 @@
+{
+  "id": "frasil",
+  "title": "FRASIL",
+  "version": "3.4.1",
+  "source": "https://github.com/styvesgoupil/frasil/releases/tag/v3.4.1",
+  "boot": {
+    "method": "native-fwsc",
+    "sha256": "9d616e9bdf5c3589bfb19f4d038f766763fab913688a5a5e9293ec4fb3e477e9"
+  },
+  "persistence": null
+}

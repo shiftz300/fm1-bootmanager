@@ -256,6 +256,15 @@ pub unsafe extern "C" fn fm1_requests(emu: *const Emulator) -> u32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fm1_read_flash(emu: *const Emulator, offset: usize, output: *mut u8, length: usize) -> bool {
+    let Some(end) = offset.checked_add(length) else { return false };
+    let Some(bytes) = (&*emu).machine.soc.flash.mem.get(offset..end) else { return false };
+    if output.is_null() { return false }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, length);
+    true
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fm1_audio_peak(emu: *const Emulator) -> u16 {
     (*emu).audio_peak
 }

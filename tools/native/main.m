@@ -16,6 +16,7 @@ extern int fm1_advance(Emulator *, uint32_t, uint8_t *);
 extern void fm1_turn(Emulator *, uint8_t, int32_t);
 extern void fm1_press(Emulator *, uint8_t);
 extern uint32_t fm1_requests(const Emulator *);
+extern bool fm1_read_flash(const Emulator *, size_t, uint8_t *, size_t);
 extern uint16_t fm1_audio_peak(const Emulator *);
 extern void fm1_key(Emulator *, uint8_t, bool);
 extern void fm1_midi(Emulator *, uint8_t, uint8_t, uint8_t);
@@ -327,10 +328,26 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
 @property unsigned pendingAudio;
 @property LCDView *lcd;
 @property NSTextField *status;
+@property BOOL sloop3;
 @property BOOL package;
 @end
 
 @implementation App
+
+- (void)exportProjectBanks:(id)sender
+{
+    const size_t projectStart = 0x7A000, projectBytes = 2 * 0xD000;
+    NSMutableData *banks = [NSMutableData dataWithLength:projectBytes];
+    if (!fm1_read_flash(self.emulator, projectStart, banks.mutableBytes, projectBytes)) return;
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.nameFieldStringValue = @"sloop3-project-banks.bin";
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response != NSModalResponseOK) return;
+        NSError *error;
+        if (![banks writeToURL:panel.URL options:NSDataWritingAtomic error:&error])
+            [self.window presentError:error];
+    }];
+}
 
 - (NSButton *)button:(NSString *)title action:(SEL)action
 {
@@ -462,6 +479,18 @@ static const char keyboardNotes[] = "zsxdcfvbhnjmq2w3e4rt6y7ui9o";
         [panel.centerYAnchor constraintEqualToAnchor:content.centerYAnchor]
     ]];
 
+    if (self.sloop3) {
+        NSMenu *menu = [[NSMenu alloc] init];
+        NSMenuItem *file = [[NSMenuItem alloc] initWithTitle:@"文件" action:nil keyEquivalent:@""];
+        file.submenu = [[NSMenu alloc] initWithTitle:@"文件"];
+        NSMenuItem *export = [[NSMenuItem alloc] initWithTitle:@"导出 SLOOP 工程快照…"
+                                                     action:@selector(exportProjectBanks:) keyEquivalent:@""];
+        export.target = self;
+        [file.submenu addItem:export];
+        [menu addItem:file];
+        NSApp.mainMenu = menu;
+    }
+
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self.lcd];
     [NSApp activateIgnoringOtherApps:YES];
@@ -494,6 +523,7 @@ int main(int argc, char **argv)
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             App *app = [[App alloc] init];
             app.emulator = emu;
+            app.sloop3 = sloop3;
             app.package = package;
             if (!package) app.endpoint = [NSString stringWithUTF8String:argv[3]];
             NSApp.delegate = app;

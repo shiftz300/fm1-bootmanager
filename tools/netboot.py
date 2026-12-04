@@ -3,6 +3,7 @@
 """Build FM-1 RAM firmware, a Kura catalog, and an XIP launcher."""
 
 import argparse
+from binascii import crc_hqx
 from collections import Counter
 import hashlib
 import hmac
@@ -32,6 +33,7 @@ def constant(name):
 LOAD = constant("NB_LOAD_MIN")
 END = constant("NB_RAM_END")
 XIP_END = 0x0200A000
+RADIO_XIP_END = 0x0200C000
 BASE = constant("NB_SRAM_BASE")
 BOARD = constant("NB_BOARD_FM1")
 ABI = constant("NB_ABI_FELUCCA")
@@ -230,6 +232,15 @@ def write_launcher_font(path):
     )
 
 
+def build_radio_source(dock_port, output_dir):
+    """Apply the launcher scan policy to the pinned Dock port in the build directory."""
+    source = output_dir / "kura-net.c"
+    patch = ROOT / "patches/kura-scan.patch"
+    subprocess.run(["patch", "-s", "-F", "0", "-o", str(source), str(dock_port / "net.c")],
+                   input=patch.read_bytes(), check=True, cwd=output_dir)
+    return source
+
+
 def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_region=None):
     test = config is None
     radio = not test and not local_emu
@@ -261,6 +272,14 @@ def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_r
                 type(port) is not int or not 1 <= port <= 65535 or
                 int(host) >> 24 in (0, 127) or int(host) >> 24 >= 224):
             raise ValueError("Invalid Wi-Fi or IPv4 configuration")
+        if "rf_calibration_copy" in values:
+            copy = bytes.fromhex(values["rf_calibration_copy"])
+            if (len(copy) != 100 or copy[0] not in (0xAA, 0xAB, 0xAC, 0xAD) or
+                    crc_hqx(copy[:-2], 0) != int.from_bytes(copy[-2:], "little") or
+                    crc_hqx(copy[30:94], 0) != int.from_bytes(copy[94:96], "little")):
+                raise ValueError("Invalid FM-1 RF calibration copy")
+            fields += [f"static const uint8_t nb_rf_copy[100] = {c_bytes(copy)};",
+                       "#define NB_RF_COPY nb_rf_copy"]
         fields += [f"#define NB_IP {int(host):#010x}u", f"#define NB_PORT {port}u",
                    f"static const char nb_ssid[] = {c_bytes(ssid + bytes(1))};",
                    f"static const char nb_password[] = {c_bytes(password + bytes(1))};"]
@@ -271,7 +290,7 @@ def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_r
     extra = [kura / "core/object_client.c", dk / "kura_auth.c"]
     if radio:
         (config_dir / "ble_rf_tables.h").write_bytes((PLATFORM / "hal/ble_rf_tables_v15.h").read_bytes())
-        extra += [kura / "ports/fm1/object_io.c", dk / "net.c", dock / "firmware/src/ble/ble_vm.c"]
+        extra += [kura / "ports/fm1/object_io.c", build_radio_source(dk, config_dir), dock / "firmware/src/ble/ble_vm.c"]
     flags = []
     if local_emu:
         flags.append("-DNETBOOT_LOCAL_EMU")
@@ -281,7 +300,7 @@ def build_launcher(image, catalog, config, dock, kura, local_emu=False, *, xip_r
         flags.append("-DNETBOOT_USB_TEST")
     if catalog:
         flags.append("-DNETBOOT_CATALOG")
-    start, end, exec_min = xip_region or (APP, XIP_END, 0)
+    start, end, exec_min = xip_region or (APP, RADIO_XIP_END if radio else XIP_END, 0)
     if exec_min:
         flags.append(f"-DNETBOOT_XIP_EXEC_MIN={exec_min:#x}u")
     result = compile_image("loader-" + config_dir.name, ROOT / "firmware/netboot.c", start, "netboot.ld",

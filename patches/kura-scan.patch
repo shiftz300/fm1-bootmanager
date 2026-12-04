@@ -1,0 +1,56 @@
+--- a/net.c
++++ b/net.c
+@@ -70,9 +70,8 @@
+     return fm1_wifi_tx(net.tx);
+ }
+ 
+-/* A hidden network still beacons. Ask for the entered SSID on that channel;
+- * a directed probe response supplies its advertised security and BSSID. */
+-static void probe_hidden(void)
++/* Send one directed probe for the configured SSID on each scan channel. */
++static void probe_network(void)
+ {
+     static const uint8_t rates[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36};
+     uint8_t *p = tx_frame();
+@@ -111,11 +110,14 @@
+         struct wn_ap ap;
+         if (n < 38 || (frame[0] != 0x80 && frame[0] != 0x50)) return;
+         int named = wn_parse_beacon(frame, n, net.channel, 0, &ap);
+-        if (!named && !net.probed && ap.ch == net.channel && ap.sec == WN_SEC_PSK) {
+-            probe_hidden();
+-        } else if (named && ap.ch == net.channel &&
++        if (!net.found && named && ap.ch >= 1 && ap.ch <= 13 &&
+             ap.sec == WN_SEC_PSK && ap.ssid_len == net.ssid_len &&
+             !memcmp(ap.ssid, net.ssid, net.ssid_len)) {
++            /* A beacon can be decoded from an adjacent channel. Join on the AP's channel. */
++            if (ap.ch != net.channel) {
++                net.channel = ap.ch;
++                fm1_wifi_set_channel(net.channel);
++            }
+             memcpy(net.bssid, ap.bssid, sizeof net.bssid);
+             net.found = 1;
+         }
+@@ -226,7 +228,7 @@
+     switch (net.phase) {
+     case SCAN:
+         if (!net.key_ready)
+-            net.key_ready = (uint8_t)wc_pmk_step(&net.job, 128u, net.pmk);
++            net.key_ready = (uint8_t)wc_pmk_step(&net.job, 16u, net.pmk);
+         if (net.found && net.key_ready) {
+             wifi_sta_set_mac_regs(net.mac, net.bssid, net.channel);
+             wifi_sta_init(&net.sta, net.mac, random_bytes);
+@@ -238,11 +240,13 @@
+             phase(JOIN);
+         } else if (net.ms - net.since >= 15000u) {
+             phase(FAILED);
+-        } else if (!net.found && net.ms - net.scan_at >= 160u) {
++        } else if (!net.found && net.ms - net.scan_at >= 280u) {
+             net.channel = net.channel % 13u + 1u;
+             net.scan_at = net.ms;
+             net.probed = 0;
+             fm1_wifi_set_channel(net.channel);
++        } else if (!net.found && !net.probed && net.ms - net.scan_at >= 20u) {
++            probe_network();
+         }
+         break;
+     case JOIN:

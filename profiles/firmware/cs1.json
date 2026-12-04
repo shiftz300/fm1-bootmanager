@@ -1,0 +1,6 @@
+{
+  "id": "cs1",
+  "title": "CS-1",
+  "boot": {"method": "ram", "load_address": "0x01c0f000"},
+  "persistence": null
+}

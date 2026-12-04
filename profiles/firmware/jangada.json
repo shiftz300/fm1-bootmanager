@@ -1,0 +1,11 @@
+{
+  "id": "jangada",
+  "title": "Jangada",
+  "version": "1.0.1",
+  "source": "https://github.com/zednaked/jangada/releases/tag/v1.0.1",
+  "boot": {
+    "method": "native-fwsc",
+    "sha256": "c382e334057bd107294940e456e5c1140754917ba152a1958af3aa1696333588"
+  },
+  "persistence": null
+}

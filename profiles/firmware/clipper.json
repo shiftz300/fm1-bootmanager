@@ -1,0 +1,11 @@
+{
+  "id": "clipper",
+  "title": "Clipper",
+  "version": "1.3.1",
+  "source": "https://github.com/isod89/clipper-fm1/releases/tag/v1.3.1",
+  "boot": {
+    "method": "native-fwsc",
+    "sha256": "b29d53498a7bc40eb6d8409270b15b53576a6d116c2839217ac6210bf96e752a"
+  },
+  "persistence": null
+}

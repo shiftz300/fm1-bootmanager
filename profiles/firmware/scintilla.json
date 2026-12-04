@@ -1,0 +1,6 @@
+{
+  "id": "scintilla",
+  "title": "Scintilla",
+  "boot": {"method": "ram", "load_address": "0x01c0f000"},
+  "persistence": null
+}

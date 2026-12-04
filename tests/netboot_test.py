@@ -41,7 +41,7 @@ def queries(name, size, after=0, header=HEADER.size, body=True):
 
 
 def build_server(home, kura):
-    exe = home / "kura"
+    exe = home / "kura-object-node"
     node = kura / "firmware/cyd-node"
     command = [os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-I", kura / "include",
                "-I", kura / "tests/object-shim", "-I", node, ROOT / "tests/netboot_kura.cpp",

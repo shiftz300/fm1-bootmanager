@@ -1,0 +1,75 @@
+--- a/crates/fm1-soc/src/lib.rs
++++ b/crates/fm1-soc/src/lib.rs
+@@ -1404,6 +1404,7 @@
+                     None => self.timer_read(addr),
+                 }
+             }
++            Region::Spi0 if addr == spiflash::SPI0_BASE + 0x0c || addr == spiflash::SPI0_BASE + 0x10 => self.sfr_get(addr),
+             Region::Spi0 => self.flash.read(addr),
+             // SPI2: transfers finish at once (CON bit 15 reads done)
+             Region::Spi2 => self.sfr_get(addr) | if addr == 0x11e00 { 0x8000 } else { 0 },
+@@ -1522,8 +1523,24 @@
+                 }
+             }
+             Region::Spi0 => {
+-                self.flash.write(addr, value);
+-                self.sync_xip();
++                let reg = addr - spiflash::SPI0_BASE;
++                if reg == 0x0c || reg == 0x10 {
++                    self.sfr_set(addr, value);
++                    if reg == 0x10 && value != 0 && self.flash.con & 0x1000 != 0 {
++                        let destination = self.sfr_get(spiflash::SPI0_BASE + 0x0c);
++                        if let Some(offset) = destination.checked_sub(RAM_BASE) {
++                            if (offset as usize).checked_add(value as usize).is_some_and(|end| end <= self.ram.len()) {
++                                for i in 0..value {
++                                    self.ram.write8(offset + i, self.flash.dma_receive_byte());
++                                }
++                                self.flash.con |= 0x8000;
++                            }
++                        }
++                    }
++                } else {
++                    self.flash.write(addr, value);
++                    self.sync_xip();
++                }
+             }
+             Region::Iomap | Region::Ana => self.sfr_set(addr, value),
+             Region::P33 => {
+@@ -1735,6 +1752,24 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn spi0_receive_dma_reads_nor() {
++        let mut soc = Soc::new(64 * 1024, vec![0; 64]);
++        let spi = spiflash::SPI0_BASE;
++        let flash_offset = 0x1123;
++        let destination = RAM_BASE + 0x200;
++        soc.flash.mem[flash_offset..flash_offset + 4].copy_from_slice(b"GBPJ");
++        soc.flash.set_cs(true);
++        for byte in [0x03, 0x00, 0x11, 0x23] {
++            soc.write32(spi + 8, byte);
++        }
++        soc.write32(spi, 0x5000);
++        soc.write32(spi + 0x0c, destination);
++        soc.write32(spi + 0x10, 4);
++        assert_eq!(soc.ram.read32(destination - RAM_BASE), u32::from_le_bytes(*b"GBPJ"));
++        assert_eq!(soc.read32(spi) & 0x8000, 0x8000);
++    }
+
+     #[test]
+     fn core_1_polling_timer4_does_not_move_the_clock() {
+--- a/crates/fm1-soc/src/spiflash.rs
++++ b/crates/fm1-soc/src/spiflash.rs
+@@ -237,6 +237,10 @@
+         }
+         self.changed = Some((base, (base + n).min(FLASH_SIZE)));
+         self.revision = self.revision.wrapping_add(1);
++    }
++
++    pub(crate) fn dma_receive_byte(&mut self) -> u8 {
++        self.transfer(0xff)
+     }
+
+     pub fn read(&mut self, addr: u32) -> u32 {

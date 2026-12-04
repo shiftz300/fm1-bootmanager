@@ -1,0 +1,11 @@
+{
+  "id": "mvave-v15",
+  "title": "M-VAVE FM-1 V15",
+  "version": "V15",
+  "source": "https://github.com/joakimeriksson/fm1-emu/blob/master/docs/stock-firmware.md",
+  "boot": {
+    "method": "native-fwsc",
+    "sha256": "db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a"
+  },
+  "persistence": null
+}

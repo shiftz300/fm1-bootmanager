@@ -1,0 +1,16 @@
+{
+  "id": "sloop3-344",
+  "title": "SLOOP 3.4.4",
+  "version": "3.4.4",
+  "source": "https://github.com/isod89/sloop3-fm1/releases/tag/v3.4.4-beta",
+  "boot": {
+    "method": "hybrid-xip",
+    "load_address": "0x01c2ffe0",
+    "ram_program": "0x01c30000",
+    "retained_xip": [
+      {"start": "0x02000400", "end": "0x020291c8"},
+      {"start": "0x02045400", "end": "0x02073ed6"}
+    ]
+  },
+  "persistence": "sloop3-gbp3"
+}

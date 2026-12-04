@@ -31,7 +31,7 @@ Run `python3 tools/boot_probe.py build/fm1-bootmanager_xip.bin --live /path/to/f
 
 ## Boot firmware from Kura into RAM
 
-The launcher opens the first page of the Kura firmware directory at startup. Turn **SELECT** or **PRESETS** to choose a firmware. Crossing a page boundary fetches the next page. **EDIT** switches between the six-item list and the selected firmware's large cover. **SEL** downloads and boots the selection.
+The launcher opens the Kura firmware directory in cover view at startup. Turn **SELECT** to choose a firmware and **PRESETS** to change sections. Crossing a page boundary fetches the next page. **EDIT** switches between the six-item list and the selected firmware's large cover. **SEL** downloads and boots a RAM entry. A **[NOR]** entry shows a USB installation hint on hardware.
 
 - **Setting** opens Wi-Fi settings. **Connect** connects or reconnects using the launcher's configured network. **Back** or **HOME** returns to the firmware list and reloads the directory.
 - **Restart** reboots the FM-1. The included tone example also reboots on **HOME**.
@@ -53,7 +53,7 @@ python3 tools/sloop3_boot.py /path/to/sloop3-3.4.4.area build/sloop3 \
   --config /path/to/node.json --dock /path/to/fm1-dock --kura /path/to/kura
 ```
 
-The command writes `sloop3-hybrid.area` (plaintext application area), `sloop3-344` (KRB1 object) and `fm1-sloop3` (authenticated Kura directory by default). Publish the RAM object before the directory with the object client. The application area stays local to the device. This build is specific to the pinned 3.4.4 release. The split has been exercised with the emulator's 1 MiB NOR model and local Kura object server. Physical FM-1 installation and radio boot have yet to be verified.
+The command writes `sloop3-hybrid.area` (plaintext application area), `sloop3-344` (KRB1 object) and `fm1-sloop3` (authenticated Kura directory by default). Publish the RAM object before the directory with the object client. The application area stays local to the device. This build is specific to the pinned 3.4.4 release. The split has been exercised with the emulator's 1 MiB NOR model and local Kura object server. On an FM-1 015 with UC25HQ80 flash, the hybrid launcher retrieved the signed catalog over Wi-Fi and booted SLOOP 3.4.4 from Kura. The host enumerated the running firmware as `FM-1 SLOOP 3`.
 
 For an emulator build, pass `--local-emu` to generate a mailbox address alongside the area. Use the native preview executable with the area, mailbox address, Kura endpoint and the trailing `--sloop3` flag. The preview then retains the original SLOOP XIP window while tracking the relocated manager independently.
 
@@ -84,9 +84,38 @@ python3 tools/netboot.py launcher --catalog fm1-catalog \
   --kura /path/to/kura --dock /path/to/fm1-dock --config /path/to/netboot.json
 ```
 
-The launcher JSON includes `host` (node IPv4 address), `port`, WPA2 `ssid` and `password`, `object_key` (Kura session key) and `catalog_key` (publisher key). Both keys use 64 hex digits. Keep the JSON, generated headers and Wi-Fi launcher private because they contain the keys and credentials. If the Kura node issues a different session key, rebuild this launcher using that key. The hardware profile produces `build/netboot/wifi/fm1-netboot.xip` and a linker map at `build/netboot/loader-wifi/app.map`. The launcher has a 40 KiB NOR budget. It leaves audio initialization to the launched firmware and uses the board’s USB download mode for rescue. Wi-Fi association, RF trim compatibility and handoff still need real-device validation.
+The launcher JSON includes `host` (node IPv4 address), `port`, WPA2 `ssid` and `password`, `object_key` (Kura session key) and `catalog_key` (publisher key). Both keys use 64 hex digits. Keep the JSON, generated headers and Wi-Fi launcher private because they contain the keys and credentials. If the Kura node issues a different session key, rebuild this launcher using that key. The hardware profile produces `build/netboot/wifi/fm1-netboot.xip` and a linker map at `build/netboot/loader-wifi/app.map`. The standalone Wi-Fi launcher has a 48 KiB NOR budget, including per-unit RF calibration. It leaves audio initialization to the launched firmware and uses the board’s USB download mode for rescue. On an FM-1 015 with UC25HQ80 flash, its SLOOP 3.4.4 hybrid build joined WPA2, obtained a DHCP lease, and read the signed catalog from Kura over Wi-Fi.
 
 The earlier single-image launcher is available as `launcher build/netboot/tone.krb --kura ... --dock ... --config ...`. Its JSON specifies `object` and its build pins one image's header digest.
+
+For a device whose factory RF records have been erased, the private launcher JSON can include `rf_calibration_copy`, the 100-byte Dock RF copy from that same unit encoded as hex. The launcher checks the factory records first and validates both checksums before using a backup. The browser template contains no unit calibration.
+
+### Firmware profiles and saved projects
+
+The publisher groups each firmware's image, cover and signed profile in `KURA/firmware/<id>/` on the SD card. The three KOW1 keys are `fm1i-<id>`, `fm1c-<id>` and `fm1p-<id>`. A profile describes the boot method, verifies the image and cover by SHA-256, and is authenticated by the catalog key. For a KRB1 entry, use `fm1i-<id>` as its object name in the existing paged catalog. Older catalog entries can still use the manifest-derived `icon-…` key.
+
+```sh
+python3 tools/firmware_profiles.py bundle profiles/firmware/sloop3-3.4.4.json \
+  build/sloop3/sloop3-344 /path/to/cover.png build/sloop3-bundle
+python3 tools/firmware_profiles.py publish sloop3-344 build/sloop3-bundle \
+  --node-config /path/to/node.json
+```
+
+### Import an original firmware file
+
+```sh
+python3 tools/import_firmware.py /path/to/drumlab.fwsc build/drumlab-import
+```
+
+Boot Manager identifies the release by SHA-256 and writes the firmware and its profile to a new directory. The supported inputs and outputs are:
+
+| Original file | Generated firmware |
+|---|---|
+| Drumlab 1.0.0-graduationday FWSC or its exact application BIN | KRB1 RAM port. Set `JIELI_TOOLCHAIN` once. The importer downloads and verifies the pinned upstream source archive, or uses `--drumlab-source` with the same archive for offline builds. Use `--target native` with the full FWSC to retain the original simulator package. |
+| SLOOP 3.4.4 beta `.area` | KRB1 hybrid RAM image. The profile records the required resident XIP ranges. To generate the paired area and its single-entry catalog, add `--sloop-launcher local` with `--node-config`, `--dock` and `--kura`. Use `wifi` for the hardware launcher configuration. |
+| M‑VAVE V16/V15, Clipper, X0X, Jangada and FRASIL FWSC releases pinned in `profiles/firmware/` | Original FWSC and a native simulator profile. |
+
+With `--node-config` or `FM1_CATALOG_KEY`, the importer also writes signed objects under `kura/`. `--artwork` attaches an optional cover. The signed profile records a content-based publication ID so a new build can have its own object names while the firmware retains its save identity. For KRB1, `catalog-entry.json` identifies the image and its manifest for inclusion in a multi-entry catalog. The signed export also generates a standalone catalog named `fm1-import`, or `fm1-sloop3` for SLOOP. The importer writes local files. To publish, use `firmware_profiles.py publish` with the publication ID shown in the signed profile filename, then publish the intended catalog. SLOOP's generated single-entry catalog is for the paired launcher.
 
 ### Open the SD card library in the macOS simulator
 
@@ -99,6 +128,61 @@ python3 tools/preview_library.py --node-config node.json --sloop-area sloop3-3.4
 ```
 
 Use the unmodified SLOOP 3.4.4 area for the resident XIP region. The preview reads the signed catalog and its covers from the board. Left/right selects firmware, up/down changes section, Tab switches view, and Return activates the selection. Selecting a `[NOR]` row opens an original FWSC in a separate simulator window. These packages are downloaded from the board and cached by their verified SHA-256. The physical FM-1 continues to use its RAM and SLOOP boot catalogs.
+
+### Original FWSC packages in the native simulator
+
+The `native-fwsc` profiles pin M‑VAVE V16 and V15, Clipper 1.3.1, X0X 1.3.1, Jangada 1.0.1, Drumlab 1.0.0-graduationday and FRASIL 3.4.1. Use the unmodified upstream package and the same `bundle` and `publish` commands. These packages rely on NOR XIP and the package's boot parameters. The macOS simulator boots the verified package with its 1 MiB NOR and 512 KiB main SRAM model. Physical FM‑1 netboot still uses KRB1 RAM and hybrid targets.
+
+```sh
+python3 tools/netboot_native.py --emu-source /path/to/fm1-emu --build-only
+python3 tools/firmware_profiles.py play mvave-v16 --node-config /path/to/node.json \
+  --native 'build/netboot/native/FM-1 Netboot.app/Contents/MacOS/fm1-netboot'
+```
+
+`play` authenticates the profile, downloads the firmware from Kura, verifies its SHA-256 and opens the simulator. Use `--check` for a headless screen and audio smoke test.
+
+### Install an original FWSC from Kura
+
+`--target install` prepares a recognized original FWSC for installation. The CYD stores and serves the original package. Boot Manager verifies the downloaded package on the computer and passes it to M-Flasher, which previews the flash changes and asks for confirmation over USB. The simulator and installer can use the same original package already published in Kura.
+
+```sh
+python3 tools/import_firmware.py /path/to/original.fwsc build/install --target install \
+  --node-config /path/to/node.json
+python3 tools/firmware_profiles.py publish PUBLICATION_ID build/install/kura \
+  --node-config /path/to/node.json
+python3 tools/firmware_profiles.py install PUBLICATION_ID --node-config /path/to/node.json
+```
+
+Use the `Publication` ID printed by the import command. Connect the FM-1 in USB download mode before running the install command. On macOS use `--flasher /Applications/M-Flasher.app/Contents/MacOS/M-Flasher` if the executable is outside `PATH`. Use `--export /path/to/verified.fwsc` to save the verified package for a separate installer. See [M-Flasher USB and confirmation instructions](https://github.com/jvitkauskas/m-flasher/blob/main/docs/usage.md).
+
+### Drumlab from SRAM
+
+Build a separate KRB1 port from the `v1.0.0-graduationday` source using the native JieLi toolchain. It keeps the original audio buffers and disables on-device NOR erase and program for this port. Projects and settings are session-only. The linker checks that the pools fit before the stacks and that the top of SRAM stays reserved for board state.
+
+```sh
+python3 tools/drumlab_ram.py /path/to/drumlab build/drumlab-ram.krb
+python3 tools/firmware_profiles.py bundle profiles/firmware/drumlab-ram.json \
+  build/drumlab-ram.krb /path/to/cover.png build/drumlab-ram-bundle
+python3 tools/firmware_profiles.py publish drumlab-ram build/drumlab-ram-bundle \
+  --node-config /path/to/node.json
+```
+
+Add `Drumlab RAM fm1i-drumlab-ram build/drumlab-ram.krb` as the three arguments to `netboot.py catalog --image` and publish the updated catalog. Press HOME once to dismiss Drumlab's initial guide before playing.
+
+Set `FM1_CATALOG_KEY` as for catalog publishing. Upload the three files using their filenames as Kura object keys, publishing the directory after the referenced objects.
+
+SLOOP saves the project using its own two-bank NOR protocol. To archive a saved copy, export **SLOOP 工程快照** from the native preview's File menu or use a local 1 MiB FM-1 flash dump. The host tool selects the newest project with valid header and data CRCs, uploads its native bytes and exports a standard `.s3p` that the SLOOP editor accepts.
+
+```sh
+python3 tools/firmware_profiles.py save profiles/firmware/sloop3-3.4.4.json \
+  sloop3-project-banks.bin --name test --node-config /path/to/node.json
+python3 tools/firmware_profiles.py export profiles/firmware/sloop3-3.4.4.json \
+  test.s3p --name test --node-config /path/to/node.json
+```
+
+The snapshot contains only SLOOP's project banks when exported from the preview. Scintilla and CS-1 profiles currently describe boot and artwork. Their RAM host has no persistence adapter yet.
+
+For SLOOP project saves in the native preview with fm1-emu 0.5.1, apply the [SPI0 DMA receive patch](patches/fm1-emu-0.5.1-spi0-dma.patch) in a separate fm1-emu checkout and pass that checkout via `--emu-source`. The original emulator models byte reads, while SLOOP uses DMA for NOR readback during saves.
 
 ### Publish firmware artwork
 

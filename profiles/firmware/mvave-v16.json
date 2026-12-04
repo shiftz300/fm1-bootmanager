@@ -1,0 +1,11 @@
+{
+  "id": "mvave-v16",
+  "title": "M-VAVE FM-1 V16",
+  "version": "V16",
+  "source": "https://www.m-vave.com/product?id=fm-1",
+  "boot": {
+    "method": "native-fwsc",
+    "sha256": "d017fb65e70aca97ee29d944470c3515a74581df5c0576bf70de917c7b2b61d5"
+  },
+  "persistence": null
+}

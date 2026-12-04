@@ -1,0 +1,8 @@
+{
+  "id": "drumlab-ram",
+  "title": "Drumlab RAM",
+  "version": "1.0.0-ram",
+  "source": "https://github.com/pbarilla/drumlab/releases/tag/v1.0.0-graduationday",
+  "boot": {"method": "ram", "load_address": "0x01c0f000"},
+  "persistence": null
+}

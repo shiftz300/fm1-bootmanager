@@ -1,0 +1,11 @@
+{
+  "id": "drumlab",
+  "title": "Drumlab",
+  "version": "1.0.0-graduationday",
+  "source": "https://github.com/pbarilla/drumlab/releases/tag/v1.0.0-graduationday",
+  "boot": {
+    "method": "native-fwsc",
+    "sha256": "5f560f3a24515e9093ee541ad86ef012fb42c7959a623cdc4e0367a689ddc5be"
+  },
+  "persistence": null
+}
