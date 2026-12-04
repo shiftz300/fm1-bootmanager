@@ -365,6 +365,14 @@ _Static_assert(NB_LEGACY_CACHE_AT + sizeof(struct nb_legacy_catalog) <= NB_RAM_E
 static struct nb_legacy_catalog *const legacy_cache = (void *)(uintptr_t)NB_LEGACY_CACHE_AT;
 static unsigned catalog_count;
 
+static const char *catalog_name(void)
+{
+#ifdef NETBOOT_NATIVE_INSTALLER
+    if (nb_device_key & 0x10000u) return "fm1-resident";
+#endif
+    return nb_catalog_object;
+}
+
 static int catalog_field_ok(const char *s, unsigned capacity, int object)
 {
     unsigned i = 0;
@@ -399,7 +407,7 @@ static int catalog_tag_ok(const uint8_t *expected, const uint8_t *const *parts, 
 
 static int catalog_read(uint32_t offset, void *buf, uint32_t bytes)
 {
-    return kura_object_read(&client, nb_catalog_object, catalog_info, offset, buf, bytes) == KURA_OBJECT_PENDING &&
+    return kura_object_read(&client, catalog_name(), catalog_info, offset, buf, bytes) == KURA_OBJECT_PENDING &&
            wait_object();
 }
 
@@ -458,7 +466,7 @@ static const char *fetch_catalog(void)
     catalog_count = 0;
     if (!ensure_transport()) return "Network unavailable";
     message("Loading firmware");
-    if (kura_object_stat(&client, nb_catalog_object) != KURA_OBJECT_PENDING || !wait_object())
+    if (kura_object_stat(&client, catalog_name()) != KURA_OBJECT_PENDING || !wait_object())
         return "Catalog unavailable";
     catalog_info = client.info;
     if (catalog_info.bytes < NB_LEGACY_CATALOG_HEADER + NB_CATALOG_TAG)

@@ -38,7 +38,7 @@ fn main() {
             println!("power cut with boot and key sectors intact");
             return;
         }
-        if chip == &expected && !reject {break;}
+        if chip == &expected && !reject && !interrupt {break;}
         if reject && emu.machine.soc.periph.ms() > 45000 {break;}
     }
     if reject {

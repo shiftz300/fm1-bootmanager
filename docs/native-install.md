@@ -47,3 +47,18 @@ bun run test
 ```
 
 The template builder reports the pairing offset. If a toolchain or source change alters the template, update its pinned SHA-256 and pairing offset in `src/sloop-hybrid.js` and rerun the browser tests. The bundled M-Flasher protocol and formats carry their MIT license in `tools/native-install/upstream/LICENSE`.
+
+## Resident mode for native FWSC
+
+X0X, Jangada, Drumlab and FRASIL have a verified common application layout and a free window in their read-only program area. For these exact releases and the supported FM-1 firmware key, opt into **保留 HOME + EDIT 无线入口** during the initial USB install. Save the verified full backup locally. Write the desired firmware entries to the Kura SD card to populate the signed `fm1-resident` catalog.
+
+Power on normally to open the installed firmware. Hold HOME + EDIT during power-on and release the keys to open the wireless installer. The two LEDs flash during the selection window. The native installer checks the signed image and retains the resident gate. It only writes within the common program area `[0x4000,0x93000)`. The boot area, VM, BTIF, user resources and key sector retain the bytes from the device. The resident stage keeps the initial USB backup fingerprint as a provisioning check.
+
+Use the initial backup and m-bootloader's recovery mode if power fails during installation. Resident mode has been tested with a simulated SPL, NOR and Kura datagram exchange. First installation to a physical FM-1 still needs hardware verification. FM-1 V15, V16, Clipper and SLOOP use separate layouts.
+
+Build the gate using `python3 tools/native_gate.py /path/to/website/public/fm1/native-gate.bin`. If it changes, update its digest in `tools/native-install/installer.js` before rebuilding the browser installer. Verify the resident images and switch cycle with:
+
+```sh
+python3 tests/resident_install_test.py --website ../fm1-bootmanager-website \
+  --kura ../kura --dock "$FM1_DOCK" --emu-source "$FM1_EMU_SOURCE"
+```
