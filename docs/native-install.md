@@ -56,7 +56,7 @@ Both the packer and the FM-1 check the layout. A native XIP image must use the p
 
 Power on normally to open the installed firmware. Hold HOME + EDIT during power-on and release the keys to open the wireless installer. The native installer checks the signed image and retains the resident gate. It writes within `[0x4000,0x93000)`. The boot area, VM, BTIF, user resources and key sector stay outside the write range. The initial USB backup fingerprint is retained for provisioning. An FM-1 already provisioned with the earlier resident stage needs the new stage installed once before it can switch to newly imported images.
 
-FM-1 V15, V16, Clipper and the original SLOOP .area require their separate layouts. These images can use their compact wireless-entry builds as described below. The resident check rejects a different storage layout or an occupied gate window before erasing. Use the initial backup and m-bootloader recovery if power fails during installation. Radio association on a physical FM-1 requires a hardware test.
+FM-1 V15, V16, Clipper and the original SLOOP .area require their separate layouts. These images can use the compact wireless-entry builds and the sealed catalog below. The resident check rejects a different storage layout or an occupied gate window before erasing. Use the initial backup and m-bootloader recovery if power fails during installation. Radio association on a physical FM-1 requires a hardware test.
 
 Build the gate using `python3 tools/native_gate.py /path/to/website/public/fm1/native-gate.bin`. If it changes, update its digest in `tools/native-install/installer.js` before rebuilding the browser installer. Verify the resident images and switch cycle with:
 
@@ -76,7 +76,7 @@ python3 tools/compact_xip.py clipper.fwsc clipper-paired.area \
   --installer ../fm1-bootmanager-website/public/fm1/native-installer.app1
 ```
 
-Use the same development tools and device JSON as [packed SLOOP](packed-sloop.md). The paired .area contains credentials and is for local installation onto the associated FM-1. Publish the original, neutral APP1 to Kura under the printed object name. The native installer's backup verification remains active. Cross-layout wireless replacement that retains the entry after reboot is pending.
+Use the same development tools and device JSON as [packed SLOOP](packed-sloop.md). The paired .area contains credentials and is for local installation onto the associated FM-1. Publish the original, neutral APP1 to Kura under the printed object name. This command uses the legacy native installer. Use the sealed catalog below to switch between different flash layouts and retain the entry.
 
 The Clipper reference image has 19,432 erased bytes in its program suffix and 2,752 bytes in the erased tail. A packed entry occupies about 21.9 KB across those two extents. The inspected original V15 and V16 images have only 544 and 0 erased bytes in the corresponding eligible extents. The same packer discovers and compresses their terminal SDK startup-copy blocks (41,052 and 86,088 bytes). It verifies the startup instructions and boot descriptor references, then redirects the copy instruction to the restored SRAM buffer. V16's DX7 resource stays byte-identical. The packed SLOOP path recompresses its RAM segment separately and keeps the factory sample bank in place.
 
@@ -86,4 +86,66 @@ Reproduce cold boot, key input, corrupted-stream fallback and byte-for-byte rang
 python3 tests/packed_xip_test.py clipper.fwsc fm1-v15.fwsc fm1-v16.fwsc --emu-source "$FM1_EMU_SOURCE" \
   --dock "$FM1_DOCK" --kura ../kura \
   --installer ../fm1-bootmanager-website/public/fm1/native-installer.app1
+```
+
+## Switching between different native layouts
+
+The sealed catalog lets a provisioned FM-1 switch between original V15, V16, Clipper, SLOOP 3.4.4, XOX, Jangada, FRASIL and Drumlab layouts. Normal power-on starts the installed application from NOR without Wi-Fi. Hold HOME + EDIT at power-on to reopen the Kura firmware picker. Every installed image carries its own compact entry, with the original application address, storage map and SLOOP sample bank in place. For a local FWSC the packer checks the space and startup-copy layout automatically.
+
+### Build and publish
+
+Use the pairing JSON and toolchain from [packed SLOOP](packed-sloop.md). From the manager repository, build a neutral installer and prepare a library from original files.
+
+```sh
+python3 ../fm1-bootmanager-website/scripts/build-sloop-template.py --native --sealed \
+  . "$FM1_DOCK" ../kura ./sealed-installer.app1
+python3 tools/pack_sealed.py ./device.json ./kura-objects \
+  --dock "$FM1_DOCK" --kura ../kura --installer ./sealed-installer.app1 \
+  --initial ./v15-paired.area --cover 'SLOOP 3.4.4=./sloop-cover.png' \
+  'FM-1 V15=./fm1-v15.fwsc' 'FM-1 V16=./fm1-v16.fwsc' \
+  'SLOOP 3.4.4=./sloop3-3.4.4.area' 'Clipper=./clipper.fwsc'
+```
+
+The optional `--initial` exports the first firmware as a paired .area for a one-time USB install with m-bootloader. Save the current NOR with M-Flasher before provisioning. Keep both the pairing JSON and the exported .area private. Use the same pairing JSON when rebuilding the library. With Pillow installed, pass a `--cover` option for each firmware that has artwork.
+
+Set `KURA_OBJECT_KEY` as described in the [Kura UDP client documentation](https://github.com/shiftz300/kura/blob/main/docs/udp-client.md) and set `KURA_HOST` to the node address, including port. Publish the generated objects under their filenames. Publish the catalog after the installer, images and any covers have been uploaded.
+
+```sh
+for file in ./kura-objects/*; do
+  key=${file##*/}
+  if [ "$key" != fm1-sealed ]; then
+    kura-object "$KURA_HOST" put "$key" "$file" || exit 1
+  fi
+done
+kura-object "$KURA_HOST" put fm1-sealed ./kura-objects/fm1-sealed
+```
+
+This build and publication flow uses the CLI. The existing browser installer continues to use its native and resident catalogs.
+
+### Backups and recovery
+
+Before any erase, the installer checks the entire target and its pairing. It writes the original 1 MiB NOR to Kura in sixteen encrypted 64 KiB objects and commits a signed manifest. The first 16 KiB and the final 4 KiB remain intact during installation. Different layouts can place code over the outgoing firmware's project or save area. The backup lets you restore the outgoing firmware and its data together.
+
+In Kura's file tree, look for a manifest `k_fm1b-<24 hex digits>.a` or `.b` in `/KURA/objects`. Use the identifier without `k_` or the storage suffix to download it and its components. Export on the computer running Bun using the same pairing JSON.
+
+```sh
+backup=fm1b-REPLACE_WITH_THE_24_HEX_DIGITS
+mkdir ./snapshot
+kura-object "$KURA_HOST" get "$backup" "./snapshot/$backup" || exit 1
+for part in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+  kura-object "$KURA_HOST" get "$backup-$part" "./snapshot/$backup-$part" || exit 1
+done
+bun tools/native-install/sealed_cli.mjs restore ./device.json "./snapshot/$backup" ./restored-nor.bin
+```
+
+Restore the resulting raw 1 MiB dump with M-Flasher in MIDI MODE. If a switch is interrupted after erase, the directory-last write sequence lets m-bootloader reach recovery. A failed backup stops the switch before erase.
+
+The sealed image format uses AES-CTR with a per-image nonce. The signed catalog pins the header and its ciphertext sector hash table. The backup uses independent encryption and authentication keys derived from the same catalog key. Its manifest authenticates every component before the recovery command writes the local dump. [NIST SP 800-38A](https://csrc.nist.gov/pubs/sp/800/38/a/final)
+
+Run the complete switch and recovery test with the production Kura object client and FM-1 emulator source.
+
+```sh
+python3 tests/sealed_install_test.py --website ../fm1-bootmanager-website \
+  --dock "$FM1_DOCK" --kura ../kura --emu-source "$FM1_EMU_SOURCE" \
+  --installer ./sealed-installer.app1 --client ../kura/target/release/kura-object
 ```

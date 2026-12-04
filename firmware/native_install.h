@@ -162,6 +162,9 @@ static int ni_program(uint32_t off, int erased)
     return !st_read(off, ni_actual, NI_SECTOR) && !memcmp(ni_actual, ni_block, NI_SECTOR);
 }
 
+#ifdef NETBOOT_SEALED_INSTALLER
+#include "sealed_install.h"
+#else
 static const char *ni_install(const char *object, const uint8_t manifest_sha[32])
 {
     extern char _start[];
@@ -229,3 +232,4 @@ static const char *ni_install(const char *object, const uint8_t manifest_sha[32]
     }
     return 0;
 }
+#endif

@@ -367,10 +367,14 @@ static unsigned catalog_count;
 
 static const char *catalog_name(void)
 {
+#ifdef NETBOOT_SEALED_INSTALLER
+    return NI_CATALOG;
+#else
 #ifdef NETBOOT_NATIVE_INSTALLER
     if (nb_device_key & 0x10000u) return "fm1-resident";
 #endif
     return nb_catalog_object;
+#endif
 }
 
 static int catalog_field_ok(const char *s, unsigned capacity, int object)

@@ -8,7 +8,7 @@ Turn **SELECT** or **PRESETS** to move between firmware cards. Press **SEL** to 
 
 ## Install original firmware for offline use
 
-The [native installer](docs/native-install.md) installs original FM-1 packages, SLOOP application areas and standalone RAM firmware into their normal on-device layout. The Kura firmware picker runs in SRAM during installation. Normal cold boot runs the installed application with Kura disconnected.
+The [native installer](docs/native-install.md) installs original FM-1 packages, SLOOP application areas and standalone RAM firmware into their normal on-device layout. The Kura firmware picker runs in SRAM during installation. Normal cold boot runs the installed application with Kura disconnected. The [sealed catalog](docs/native-install.md#switching-between-different-native-layouts) adds cross-layout switching through HOME + EDIT and saves the outgoing NOR to Kura before installing.
 
 ## Build and run
 

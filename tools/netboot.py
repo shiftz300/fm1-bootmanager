@@ -195,7 +195,7 @@ def pack_icon(image_path, manifest, key):
     canvas = Image.new("RGB", (ICON_SIDE, ICON_SIDE), (9, 18, 24))
     canvas.paste(source, ((ICON_SIDE - source.width) // 2, (ICON_SIDE - source.height) // 2), source)
     indexed = canvas.quantize(colors=ICON_COLORS, dither=Image.Dither.NONE)
-    palette = indexed.getpalette()
+    palette = bytes(indexed.getpalette()).ljust(ICON_COLORS * 3, b"\0")
     colors = [(palette[i] >> 3) << 11 | (palette[i + 1] >> 2) << 5 | palette[i + 2] >> 3
               for i in range(0, ICON_COLORS * 3, 3)]
     pixels = bytes(indexed.tobytes())

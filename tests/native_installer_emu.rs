@@ -8,6 +8,8 @@ fn main() {
     let expected = fs::read(&argv[3]).unwrap();
     let reject = argv[6] == "reject";
     let interrupt = argv[6] == "interrupt";
+    let backup_root = argv.get(7);
+    let rounds = if backup_root.is_some() && !reject { 36_000 } else { 9_000 };
     let endpoint: SocketAddrV4 = argv[4].parse().unwrap();
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket.connect(endpoint).unwrap();
@@ -26,9 +28,20 @@ fn main() {
         emu.schedule(t+100, Action::Key {id:3,down:false});
     }
     let mut invalidated = false;
-    for _ in 0..9000 {
+    let mut checked_backup = false;
+    for _ in 0..rounds {
         emu.advance(10).unwrap();
         let chip = &emu.machine.soc.flash.mem;
+        if let Some(root) = backup_root.filter(|_| !checked_backup && emu.machine.soc.flash.revision > initial) {
+            let spare = fs::read_dir(root).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                name.to_str().is_some_and(|name| name.starts_with("k_fm1b-") && name.len() == 33)
+                    && entry.metadata().unwrap().len() == 512 + 572
+            });
+            assert!(spare, "NOR changed before the backup manifest was committed");
+            checked_backup = true;
+        }
         if chip[0x4000..0x5000].iter().all(|x| *x == 255) { invalidated=true; }
         if interrupt && emu.machine.soc.flash.revision-initial > 5 {
             // Drop power before the new application directory can be committed.
@@ -48,6 +61,9 @@ fn main() {
         assert!(invalidated, "first sector was never invalidated");
         assert!(emu.machine.soc.flash.mem == expected,"did not commit; {} requests, pc {:x}, revision {}",
                 emu.requests,emu.machine.cpu.pc,emu.machine.soc.flash.revision-initial);
+    }
+    if let Some(result) = argv.get(8) {
+        fs::write(result, &emu.machine.soc.flash.mem).unwrap();
     }
     println!("{}: {} Kura requests, {} NOR mutations",argv[6],emu.requests,emu.machine.soc.flash.revision-initial);
 }
